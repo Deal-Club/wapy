@@ -68,17 +68,41 @@ pannes logicielles. Un incendie, une erreur chez l'hébergeur ou un rançongicie
 emporte le disque et les sauvegardes du même coup. Elles sont donc recopiées
 chaque nuit vers un espace distant.
 
-La clé utilisée par le serveur est créée **sans droit de suppression**. C'est le
-point qui compte : quelqu'un qui prendrait le contrôle de la machine pourrait
-détruire les données locales, mais il ne pourrait ni lire les copies distantes
-(elles sont chiffrées, et il n'a pas la clé privée) ni les effacer. Le script
-emploie `rclone copy` et jamais `rclone sync` — `sync` efface à distance ce qui
-a disparu en local, ce qui rendrait à un attaquant exactement le pouvoir qu'on
-vient de lui retirer.
+Ce qui protège ces copies n'est pas la permission de la clé, mais **Object Lock**
+activé sur le bucket. L'interface de Backblaze ne permet pas de créer une clé
+privée du droit de suppression ; le refus vient donc du fichier lui-même, ce qui
+est plus solide : peu importe la clé employée, un fichier sous rétention ne peut
+pas être détruit. Vérifié le 24 août 2026 — une suppression réelle est refusée
+avec `Access Denied (401)`.
 
-En conséquence, l'expiration des vieilles archives ne peut pas être faite par le
-serveur : elle se règle par une **règle de cycle de vie sur le bucket**, côté
-hébergeur.
+Deux pièges autour de ce réglage, tous deux rencontrés :
+
+- **Object Lock activé sans durée de rétention ne protège rien.** Il rend le
+  verrouillage possible, mais chaque fichier arrive sans protection tant
+  qu'aucune rétention par défaut n'est définie sur le bucket.
+- **La rétention doit égaler le délai de masquage du cycle de vie.** Si elle est
+  plus courte, quelqu'un qui aurait la clé peut *masquer* les archives — une
+  opération qu'Object Lock laisse passer, car elle ne détruit rien — et la règle
+  de cycle de vie les supprimera dès l'expiration de la rétention, donc en
+  avance. Rétention et masquage réglés sur la même durée, l'opération n'avance
+  plus rien.
+
+Le script emploie `rclone copy` et jamais `rclone sync` : `sync` efface à
+distance ce qui a disparu en local, ce qui rendrait à un attaquant exactement le
+pouvoir qu'on cherche à lui retirer.
+
+Pour tester soi-même que le verrou tient, `--b2-hard-delete` est indispensable.
+Sans cette option, rclone ne supprime pas — il masque — et le test conclut à une
+faille qui n'existe pas :
+
+```bash
+rclone --config /etc/wapy/rclone.conf --b2-hard-delete \
+  deletefile "$(cat /etc/wapy/offsite-dest.txt)/fichier-temoin"
+# doit échouer : « Access Denied (401 access_denied) »
+```
+
+L'expiration des vieilles archives ne peut donc pas être faite par le serveur :
+elle se règle par une **règle de cycle de vie sur le bucket**, côté hébergeur.
 
 | Fichier | Rôle |
 |---|---|

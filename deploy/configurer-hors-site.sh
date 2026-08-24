@@ -48,19 +48,27 @@ date -Is > "$temoin"
 rclone --config "$CONF" copyto "$temoin" "b2:$bucket/.temoin-hors-site" >/dev/null 2>&1
 echo "     OK"
 
-# Le point décisif : la clé ne doit PAS pouvoir supprimer. C'est ce qui protège
-# les sauvegardes d'un rançongiciel — un attaquant maître du serveur ne doit pas
-# pouvoir effacer les copies distantes avec les identifiants qu'il y trouvera.
-echo "3/4  Vérification que la clé NE PEUT PAS supprimer…"
-if rclone --config "$CONF" deletefile "b2:$bucket/.temoin-hors-site" >/dev/null 2>&1; then
+# Le point décisif : les archives distantes doivent résister à une suppression,
+# même lancée avec les identifiants trouvés sur le serveur. C'est ce qui protège
+# d'un rançongiciel.
+#
+# « --b2-hard-delete » est indispensable ici. Sans lui, rclone ne supprime pas :
+# il masque le fichier, opération qu'Object Lock laisse évidemment passer. Le
+# test annoncerait alors une faille inexistante — il l'a fait une fois.
+echo "3/4  Vérification qu'une suppression est bien REFUSÉE…"
+if rclone --config "$CONF" --b2-hard-delete deletefile \
+     "b2:$bucket/.temoin-hors-site" >/dev/null 2>&1; then
   echo
-  echo "     ⚠  ATTENTION : cette clé PEUT supprimer des fichiers."
+  echo "     ⚠  ATTENTION : le fichier témoin a pu être détruit."
   echo "     Quelqu'un qui prendrait le serveur pourrait effacer les"
-  echo "     sauvegardes distantes. Recréez une clé sans « deleteFiles »"
-  echo "     puis relancez ce script. La configuration reste en place en"
-  echo "     attendant : mieux vaut une copie imparfaite que pas de copie."
+  echo "     sauvegardes distantes. Vérifiez qu'Object Lock est actif sur"
+  echo "     le bucket AVEC une rétention par défaut : activé sans durée,"
+  echo "     il ne protège rien. La configuration reste en place en"
+  echo "     attendant — mieux vaut une copie imparfaite que pas de copie."
+  verrou="non protégé"
 else
-  echo "     OK — la clé est en écriture seule, les copies sont protégées."
+  echo "     OK — suppression refusée par Object Lock, les copies sont protégées."
+  verrou="protégé par Object Lock"
 fi
 rm -f "$temoin"
 
@@ -76,6 +84,10 @@ echo "── Terminé ──"
 echo "Archives présentes à distance :"
 rclone --config "$CONF" ls "b2:$bucket" | awk '{printf "  %10.1f Ko  %s\n", $1/1024, $2}'
 echo
-echo "Pensez à régler l'expiration côté Backblaze (Lifecycle Settings) :"
-echo "la clé n'a pas le droit de supprimer, le serveur ne peut donc pas"
-echo "faire le ménage lui-même. 30 jours de conservation est un bon réglage."
+echo "État des copies distantes : $verrou"
+echo
+echo "L'expiration des vieilles archives se règle côté Backblaze"
+echo "(Lifecycle Settings) : le serveur ne peut pas faire le ménage lui-même."
+echo "Réglez la rétention Object Lock sur la MÊME durée que le délai de"
+echo "masquage du cycle de vie. Une rétention plus courte laisserait un"
+echo "attaquant masquer les archives pour les faire expirer en avance."
