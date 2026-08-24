@@ -13,6 +13,8 @@ ETATS="/home/ubuntu/wapy-backups"
 STATE_FILE="$ETATS/uptime.state"
 SAUVE_STATE="$ETATS/sauvegarde.state"
 SAUVE_COEUR="$ETATS/derniere-sauvegarde.txt"
+COPIE_COEUR="$ETATS/derniere-copie-distante.txt"
+DEST_FILE="/etc/wapy/offsite-dest.txt"
 SEUIL_SAUVEGARDE_H=30            # le cron tourne à 3 h : 30 h tolèrent un décalage
 URL="https://wapy.pro/api/widget/config?k=ping"  # exerce l'API
 [ -f "$DIR/.uptime_env" ] && . "$DIR/.uptime_env"
@@ -43,17 +45,32 @@ fi
 # plus rien. En août 2026, douze nuits d'échec sont passées inaperçues parce que
 # le cron appelait un script privé de son bit d'exécution. On surveille donc
 # l'âge du battement de cœur écrit par backup.sh à chaque succès.
-if [ -f "$SAUVE_COEUR" ]; then
-  age_h=$(( ( $(date +%s) - $(date -r "$SAUVE_COEUR" +%s) ) / 3600 ))
-else
-  age_h=999
+age_de() {  # âge en heures du fichier passé en argument ; 999 s'il n'existe pas
+  [ -f "$1" ] || { echo 999; return; }
+  echo $(( ( $(date +%s) - $(date -r "$1" +%s) ) / 3600 ))
+}
+
+age_local=$(age_de "$SAUVE_COEUR")
+sauve_now="ok"; motif=""
+if [ "$age_local" -ge "$SEUIL_SAUVEGARDE_H" ]; then
+  sauve_now="perimee"
+  motif="aucune sauvegarde réussie depuis ${age_local} h"
+elif [ -s "$DEST_FILE" ]; then
+  # La copie distante n'est surveillée que si elle est configurée. Sans ce
+  # garde-fou, une installation sans hors-site alerterait en boucle. Mais une
+  # fois configurée, son silence doit crier : croire à une protection contre un
+  # sinistre qu'on n'a plus est pire que de savoir qu'on n'en a pas.
+  age_distant=$(age_de "$COPIE_COEUR")
+  if [ "$age_distant" -ge "$SEUIL_SAUVEGARDE_H" ]; then
+    sauve_now="perimee"
+    motif="sauvegardes locales à jour, mais aucune copie hors-site depuis ${age_distant} h"
+  fi
 fi
-sauve_now="ok"; [ "$age_h" -ge "$SEUIL_SAUVEGARDE_H" ] && sauve_now="perimee"
 sauve_prev="$(cat "$SAUVE_STATE" 2>/dev/null || echo ok)"
 
 if [ "$sauve_now" != "$sauve_prev" ]; then
   if [ "$sauve_now" = "perimee" ]; then
-    send "🚨 Wapy : aucune sauvegarde réussie depuis ${age_h} h. Voir /home/ubuntu/wapy-backups/backup.log."
+    send "🚨 Wapy : $motif. Voir /home/ubuntu/wapy-backups/backup.log."
   else
     send "✅ Wapy : les sauvegardes ont repris."
   fi

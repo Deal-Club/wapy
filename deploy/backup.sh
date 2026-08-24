@@ -13,6 +13,8 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DEPLOY_DIR="/home/ubuntu/wapy-platform/deploy"
 BACKUP_DIR="/home/ubuntu/wapy-backups"
 RECIPIENT="/etc/wapy/backup-recipient.txt"
+RCLONE_CONF="/etc/wapy/rclone.conf"      # identifiants de l'espace distant
+DEST_FILE="/etc/wapy/offsite-dest.txt"   # ex. « b2:wapy-sauvegardes »
 KEEP_DAYS=7
 STAMP="$(date +%Y%m%d_%H%M%S)"
 
@@ -35,8 +37,12 @@ trap 'rm -f "$BACKUP_DIR"/.en-cours_*' EXIT
 
 # 1) Base de données (dump SQL, compressé puis chiffré à la volée : le contenu
 #    en clair ne touche jamais le disque)
+#    « </dev/null » n'est pas décoratif : docker compose exec lit l'entrée
+#    standard et avalerait ce qui suit si le script était lui-même alimenté par
+#    un tube ou un heredoc. Sous cron l'entrée est vide, mais un lancement à la
+#    main verrait la suite du script disparaître sans le moindre message.
 tmp="$BACKUP_DIR/.en-cours_db_$STAMP"
-docker compose exec -T postgres pg_dump -U wapy wapy | gzip | age -R "$RECIPIENT" > "$tmp"
+docker compose exec -T postgres pg_dump -U wapy wapy </dev/null | gzip | age -R "$RECIPIENT" > "$tmp"
 mv "$tmp" "$BACKUP_DIR/db_$STAMP.sql.gz.age"
 
 # 2) Sessions WhatsApp — évite de re-scanner tous les QR après un incident.
@@ -61,11 +67,32 @@ for vol in waha_sessions waha_pont_sessions; do
   mv "$tmp" "$BACKUP_DIR/${vol}_$STAMP.tgz.age"
 done
 
-# 3) Purge des sauvegardes plus vieilles que KEEP_DAYS jours
+# 3) Copie hors du serveur.
+#    Les archives locales ne protègent que des pannes logicielles : un incendie,
+#    une erreur chez l'hébergeur ou un rançongiciel emporte le disque et les
+#    sauvegardes avec lui. La clé utilisée ici n'a volontairement PAS le droit
+#    de suppression : quelqu'un qui prendrait le contrôle du serveur pourrait
+#    détruire les données locales, mais ni lire ni effacer les copies distantes.
+#    L'expiration des vieilles archives est donc réglée côté hébergeur, par une
+#    règle de cycle de vie sur le bucket — pas ici.
+if [ -s "$DEST_FILE" ] && [ -s "$RCLONE_CONF" ]; then
+  dest="$(head -1 "$DEST_FILE")"
+  # « copy » et non « sync » : sync efface à distance ce qui a disparu en local.
+  # Ce serait rendre à un attaquant exactement le pouvoir qu'on vient de lui
+  # retirer — il lui suffirait de vider le dossier local.
+  if rclone --config "$RCLONE_CONF" copy "$BACKUP_DIR" "$dest" \
+       --include '*.age' --transfers 2 --retries 3 >>"$BACKUP_DIR/offsite.log" 2>&1; then
+    date -Is > "$BACKUP_DIR/derniere-copie-distante.txt"
+  else
+    echo "$(date -Is) ECHEC de la copie hors-site vers $dest — voir offsite.log" >&2
+  fi
+fi
+
+# 4) Purge des sauvegardes locales plus vieilles que KEEP_DAYS jours
 find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'db_*' -o -name 'waha*' \) \
   -mtime "+$KEEP_DAYS" -delete
 
-# 4) Battement de cœur. C'est ce fichier que la surveillance interroge pour
+# 5) Battement de cœur. C'est ce fichier que la surveillance interroge pour
 #    savoir si les sauvegardes tournent encore. Sans lui, douze nuits d'échec
 #    consécutives ont pu passer inaperçues en août 2026 : le cron appelait un
 #    script sans bit d'exécution, et personne ne voyait le « Permission denied ».

@@ -61,6 +61,41 @@ ssh agmtec 'cd /home/ubuntu/wapy-platform/deploy && \
 
 Pour le pont, remplacer `waha` par `waha-pont` et l'archive correspondante.
 
+## La copie hors du serveur
+
+Des archives chiffrées posées à côté des données vivantes ne protègent que des
+pannes logicielles. Un incendie, une erreur chez l'hébergeur ou un rançongiciel
+emporte le disque et les sauvegardes du même coup. Elles sont donc recopiées
+chaque nuit vers un espace distant.
+
+La clé utilisée par le serveur est créée **sans droit de suppression**. C'est le
+point qui compte : quelqu'un qui prendrait le contrôle de la machine pourrait
+détruire les données locales, mais il ne pourrait ni lire les copies distantes
+(elles sont chiffrées, et il n'a pas la clé privée) ni les effacer. Le script
+emploie `rclone copy` et jamais `rclone sync` — `sync` efface à distance ce qui
+a disparu en local, ce qui rendrait à un attaquant exactement le pouvoir qu'on
+vient de lui retirer.
+
+En conséquence, l'expiration des vieilles archives ne peut pas être faite par le
+serveur : elle se règle par une **règle de cycle de vie sur le bucket**, côté
+hébergeur.
+
+| Fichier | Rôle |
+|---|---|
+| `/etc/wapy/rclone.conf` | identifiants de l'espace distant (600, `ubuntu`) |
+| `/etc/wapy/offsite-dest.txt` | destination, ex. `b2:wapy-sauvegardes` |
+| `~/wapy-backups/derniere-copie-distante.txt` | horodatage de la dernière copie réussie |
+| `~/wapy-backups/offsite.log` | journal des transferts |
+
+Tant que ces deux fichiers de configuration sont vides, la copie distante est
+simplement ignorée et la surveillance ne s'en plaint pas. Dès qu'ils sont
+renseignés, un silence de plus de 30 h déclenche une alerte Telegram.
+
+```bash
+# Vérifier ce qui est réellement arrivé à destination
+ssh agmtec 'rclone --config /etc/wapy/rclone.conf ls "$(cat /etc/wapy/offsite-dest.txt)"'
+```
+
 ## Vérifier que les sauvegardes tournent
 
 Elles se sont déjà arrêtées douze nuits d'affilée sans que personne ne le
