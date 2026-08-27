@@ -1,5 +1,15 @@
 # Reverse-proxy interne (HTTP). L'HTTPS est terminé par nginx en amont (cf. https-nginx.md).
-:80 {
+#
+# Les domaines sont nommés explicitement plutôt que servis sur un « :80 » sans
+# condition. Un bloc « :80 » nu attrape tout nom d'hôte : le 24/08/2026, nginx a
+# laissé passer camaras-inspeccion.com — un domaine tiers — et Caddy l'a servi
+# sans broncher, au point de faire croire à un piratage. Nommer les domaines rend
+# Wapy structurellement incapable de répondre pour le site de quelqu'un d'autre,
+# même si la protection posée côté nginx venait à disparaître.
+#
+# Le préfixe « http:// » est obligatoire : sans lui, Caddy chercherait à obtenir
+# lui-même un certificat pour ces domaines, alors que nginx s'en charge déjà.
+http://wapy.pro, http://www.wapy.pro {
 	# `/pont/*` : API du pont développeurs. Sans cette entrée, les appels tombent
 	# sur Next et renvoient 404 — la page /developpeurs existe, mais l'API sous
 	# le même préfixe n'était pas jointe.
@@ -10,4 +20,10 @@
 	handle {
 		reverse_proxy web:3001
 	}
+}
+
+# Tout autre nom d'hôte est refusé, y compris un accès direct par l'adresse IP.
+# Ce bloc est le filet : il ne doit jamais rien servir.
+:80 {
+	respond 404
 }
