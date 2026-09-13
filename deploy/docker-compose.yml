@@ -52,6 +52,10 @@ services:
       - GENIUSPAY_API_SECRET=${GENIUSPAY_API_SECRET:-}
       - GENIUSPAY_WEBHOOK_SECRET=${GENIUSPAY_WEBHOOK_SECRET:-}
       - GENIUSPAY_BASE_URL=${GENIUSPAY_BASE_URL:-https://geniuspay.ci/api/v1/merchant}
+      # Un seul client OAuth pour l'Agenda ET la connexion par compte Google.
+      # Ses URI de redirection autorisees doivent contenir les deux :
+      #   PUBLIC_URL/api/google/callback   (Agenda)
+      #   PUBLIC_URL/auth/google/callback  (connexion, cf. saas/google_login.py)
       - GOOGLE_OAUTH_CLIENT_ID=${GOOGLE_OAUTH_CLIENT_ID:-}
       - GOOGLE_OAUTH_CLIENT_SECRET=${GOOGLE_OAUTH_CLIENT_SECRET:-}
       - WAPY_FERNET_KEY=${WAPY_FERNET_KEY:-}

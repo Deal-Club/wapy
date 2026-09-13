@@ -5,6 +5,7 @@ import Link from "next/link";
 import { api, setToken, getToken } from "@/lib/api";
 import WapyMarque from "@/components/WapyMarque";
 import PanneauAuth from "@/components/gabarit/PanneauAuth";
+import BoutonGoogle from "@/components/BoutonGoogle";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -89,6 +90,8 @@ export default function SignupPage() {
                 {loading ? "Création…" : "Créer mon compte"}
               </button>
             </form>
+
+            <BoutonGoogle espace="etablissement" libelle="Créer mon compte avec Google" />
 
             <p className="mt-5 border-t border-line pt-5 text-center text-sm text-muted">
               Déjà un compte ?{" "}

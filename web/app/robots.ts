@@ -3,12 +3,13 @@ import { SITE_URL } from "@/lib/site";
 
 /**
  * Zones fermées aux robots. Correspond exactement aux routes non publiques de
- * `web/app/` (/admin, /dashboard, /login, /onboarding, /widget) et aux zones
+ * `web/app/` (/admin, /dashboard, /login, /mot-de-passe-oublie, /reinitialiser,
+ * /connexion-google, /onboarding, /widget) et aux zones
  * privées servies sur la même origine par le reverse-proxy (/api, /auth,
  * /webhook, /media : cf. `deploy/Caddyfile`). Toute nouvelle route ou zone
  * privée doit être ajoutée ici, sinon elle finit indexée.
  */
-const PRIVE = ["/dashboard", "/onboarding", "/admin", "/login", "/widget", "/api", "/auth", "/webhook", "/media"];
+const PRIVE = ["/dashboard", "/onboarding", "/admin", "/login", "/mot-de-passe-oublie", "/reinitialiser", "/connexion-google", "/widget", "/api", "/auth", "/webhook", "/media"];
 
 /**
  * Crawlers d'IA autorisés nommément : sans eux, aucune citation possible dans

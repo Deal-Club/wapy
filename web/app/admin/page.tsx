@@ -23,6 +23,7 @@ export default function Admin() {
   const [pontIsole, setPontIsole] = useState(true);
   const [loading, setLoading] = useState(true);
   const [denied, setDenied] = useState(false);
+  const [panne, setPanne] = useState(false);
   const [authed, setAuthed] = useState<boolean | null>(null);
 
   async function load() {
@@ -34,6 +35,7 @@ export default function Admin() {
       setPontIsole(p.waha_isole);
     } catch (e: any) {
       if ((e.message || "").includes("administrateur") || (e.message || "").includes("403")) setDenied(true);
+      else setPanne(true);
     } finally {
       setLoading(false);
     }
@@ -52,6 +54,14 @@ export default function Admin() {
   }
 
   if (loading) return <main className="mx-auto max-w-6xl px-4 py-10 text-sm text-muted">Chargement…</main>;
+  if (panne)
+    return (
+      <main className="mx-auto max-w-lg px-4 py-16 text-center">
+        <h1 className="font-display text-2xl">Impossible de charger l&apos;administration</h1>
+        <p className="mt-2 text-muted">Votre session a peut-être expiré. Reconnectez-vous pour continuer.</p>
+        <button className="btn mt-6" onClick={() => { clearToken(); router.replace("/login"); }}>Se reconnecter</button>
+      </main>
+    );
   if (denied)
     return (
       <main className="mx-auto max-w-lg px-4 py-16 text-center">

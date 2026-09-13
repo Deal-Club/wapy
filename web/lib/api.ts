@@ -11,6 +11,25 @@ export function clearToken() {
   localStorage.removeItem("wapy_token");
 }
 
+/**
+ * Session refusée par l'API alors qu'un jeton était présent : il est expiré ou
+ * invalide. On l'oublie et on renvoie à la connexion. Sans cela, le tableau de
+ * bord restait figé sur « Chargement… » avec un bouton Déconnexion jamais
+ * affiché, et la page de connexion renvoyait au tableau de bord dès qu'un
+ * jeton existait, valide ou non : l'administrateur ne pouvait plus en sortir.
+ */
+export function sessionExpiree() {
+  clearToken();
+  if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+    window.location.replace("/login?expire=1");
+  }
+}
+
+/** Adresse de départ de la connexion Google, pour un espace donné. */
+export function urlGoogle(espace: "etablissement" | "pont"): string {
+  return `${BASE}/auth/google?espace=${espace}`;
+}
+
 async function req(path: string, opts: RequestInit = {}): Promise<any> {
   const headers: Record<string, string> = { ...(opts.headers as Record<string, string>) };
   const tok = getToken();
@@ -22,6 +41,9 @@ async function req(path: string, opts: RequestInit = {}): Promise<any> {
       const j = await res.json();
       msg = j.detail || msg;
     } catch {}
+    // Les routes /auth/* répondent 401 pour un mauvais mot de passe : ce n'est
+    // pas une session expirée. Seules les routes protégées le sont.
+    if (res.status === 401 && tok && path.startsWith("/api/")) sessionExpiree();
     throw new Error(msg);
   }
   const ct = res.headers.get("content-type") || "";
@@ -42,6 +64,18 @@ export const api = {
       body: JSON.stringify({ email, password }),
     }),
   me: () => req("/api/me"),
+  motDePasseOublie: (email: string) =>
+    req("/auth/mot-de-passe-oublie", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    }),
+  reinitialiser: (token: string, mot_de_passe: string): Promise<{ token: string; espace: "etablissement" | "pont" }> =>
+    req("/auth/reinitialiser", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, mot_de_passe }),
+    }),
   changePassword: (new_password: string) =>
     req("/api/change-password", {
       method: "POST",

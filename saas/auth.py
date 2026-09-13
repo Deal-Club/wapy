@@ -34,7 +34,11 @@ def _lire_jwt_secret() -> str:
 
 JWT_SECRET = _lire_jwt_secret()
 JWT_ALGO = "HS256"
-TOKEN_TTL = 60 * 60 * 24 * 7  # 7 jours
+# Trente jours. À sept jours, l'administrateur retrouvait chaque semaine un
+# tableau de bord figé sur « Chargement… » : le jeton avait expiré et rien ne le
+# disait. L'expiration est désormais traitée côté web (retour à la connexion),
+# mais un délai plus long évite de l'imposer sans raison.
+TOKEN_TTL = 60 * 60 * 24 * 30
 
 
 class SignupError(Exception):
@@ -79,6 +83,72 @@ def verify_state(token: str, purpose: str) -> dict:
     if d.get("purpose") != purpose:
         raise ValueError("state: finalité invalide")
     return d
+
+
+# --- Réinitialisation du mot de passe ---------------------------------------
+#
+# Le lien envoyé par e-mail porte un jeton signé, court, lié à l'empreinte du
+# hash courant : dès que le mot de passe change, l'empreinte change et le lien
+# ne vaut plus rien. Usage unique sans table ni colonne supplémentaire.
+
+RESET_TTL = 3600  # 1 h : le temps de lire l'e-mail, pas plus
+
+ESPACES = ("etablissement", "pont")
+
+
+def _empreinte_hash(password_hash: str) -> str:
+    import hashlib
+    return hashlib.sha256((password_hash or "").encode()).hexdigest()[:16]
+
+
+def sign_reset(espace: str, compte_id: int, password_hash: str, now: int | None = None) -> str:
+    now = now or int(time.time())
+    payload = {"purpose": "reset", "esp": espace, "cid": compte_id,
+               "emp": _empreinte_hash(password_hash), "iat": now, "exp": now + RESET_TTL}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+def compte_pour_reset(session, token: str):
+    """Le compte visé par un lien de réinitialisation, ou None si le lien est
+    invalide, expiré, déjà utilisé ou forgé. Renvoie `(espace, compte)`."""
+    try:
+        d = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except Exception:
+        return None
+    if d.get("purpose") != "reset" or d.get("esp") not in ESPACES:
+        return None
+    modele = models.User if d["esp"] == "etablissement" else models.PontApp
+    compte = session.get(modele, d.get("cid"))
+    if not compte or _empreinte_hash(compte.password_hash) != d.get("emp"):
+        return None
+    return d["esp"], compte
+
+
+def comptes_par_email(session, email: str) -> list:
+    """Tous les comptes portant cette adresse, dans les deux espaces.
+
+    Une même adresse peut tenir un établissement et un compte de pont : les
+    deux existent déjà en production. Chacun reçoit son propre lien.
+    """
+    email = (email or "").strip().lower()
+    out = []
+    user = session.query(models.User).filter_by(email=email).first()
+    if user:
+        out.append(("etablissement", user))
+    app = session.query(models.PontApp).filter_by(email=email).first()
+    if app:
+        out.append(("pont", app))
+    return out
+
+
+def masquer_email(email: str) -> str:
+    """`prenom.nom@gmail.com` devient `p***@gmail.com` : assez pour reconnaître
+    une personne dans un journal, pas assez pour l'y trouver."""
+    email = (email or "").strip().lower()
+    if "@" not in email:
+        return "***"
+    local, domaine = email.split("@", 1)
+    return f"{local[:1]}***@{domaine}"
 
 
 def admin_emails() -> set[str]:

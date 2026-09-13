@@ -125,6 +125,15 @@ class ChangePasswordIn(BaseModel):
     new_password: str
 
 
+class MotDePasseOublieIn(BaseModel):
+    email: EmailStr
+
+
+class ReinitialiserIn(BaseModel):
+    token: str
+    mot_de_passe: str
+
+
 class AdminTenantIn(BaseModel):
     plan: str | None = None
     status: str | None = None
@@ -263,13 +272,10 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {"status": "ok", "service": "Wapy Platform"}
 
     # --- Auth ---
-    @app.post("/auth/signup")
-    def signup(body: SignupIn, s=Depends(db)):
+    def _ouvrir_etablissement(s, email: str, password: str, resto_nom: str):
+        """Compte + établissement + essai gratuit. Commun au formulaire et à Google."""
         from saas import billing
-        try:
-            user, tenant = auth.signup(s, body.email, body.password, body.resto_nom)
-        except auth.SignupError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        user, tenant = auth.signup(s, email, password, resto_nom)
         # Essai gratuit de 7 jours (tout inclus) à l'inscription.
         s.add(models.Subscription(
             tenant_id=tenant.id, plan="", addons=[], status="trial",
@@ -281,14 +287,130 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         # juger sur son plus mauvais jour. Le volume d'un essai est négligeable.
         tenant.wapy_model = billing.TRIAL_ENT["model"] or tenant.wapy_model
         s.commit()
+        return user, tenant
+
+    @app.post("/auth/signup")
+    def signup(body: SignupIn, s=Depends(db)):
+        try:
+            user, tenant = _ouvrir_etablissement(s, body.email, body.password, body.resto_nom)
+        except auth.SignupError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return {"token": auth.create_token(user.id, tenant.id), "tenant": {"id": tenant.id, "name": tenant.name}}
 
     @app.post("/auth/login")
     def login(body: LoginIn, s=Depends(db)):
         user = auth.authenticate(s, body.email, body.password)
         if not user:
+            # Le journal dit pourquoi, sans livrer l'adresse ni le mot de passe.
+            # Le 12/09/2026, douze refus d'affilée sur cette route venaient d'un
+            # développeur qui se connectait ici avec son compte de pont : sans
+            # cette ligne, rien ne le distinguait d'une faute de frappe.
+            comptes = dict(auth.comptes_par_email(s, body.email))
+            if "etablissement" in comptes:
+                raison = "mot de passe incorrect"
+            elif "pont" in comptes:
+                raison = "compte développeur (pont), pas d'établissement"
+            else:
+                raison = "compte inconnu"
+            logger.warning("Connexion refusée pour %s : %s", auth.masquer_email(body.email), raison)
             raise HTTPException(status_code=401, detail="identifiants invalides")
         return {"token": auth.create_token(user.id, user.tenant_id)}
+
+    # --- Mot de passe oublié ---
+    #
+    # Une seule route pour les deux espaces : la personne qui a oublié son mot de
+    # passe ne sait pas toujours si elle tient un établissement ou un compte de
+    # pont, et n'a pas à le savoir. Chaque compte trouvé reçoit son propre lien.
+
+    @app.post("/auth/mot-de-passe-oublie")
+    def mot_de_passe_oublie(body: MotDePasseOublieIn, s=Depends(db)):
+        from saas import notify
+        for espace, compte in auth.comptes_par_email(s, body.email):
+            token = auth.sign_reset(espace, compte.id, compte.password_hash)
+            url = f"{PUBLIC_URL}/reinitialiser?token={token}"
+            quoi = "la console développeurs" if espace == "pont" else "le tableau de bord de votre assistant"
+            lignes = [
+                f"Ce lien ouvre {quoi} et vous laisse choisir un nouveau mot de passe.",
+                "Il est valable une heure et ne sert qu'une fois.",
+                "Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail : votre mot de passe reste inchangé.",
+            ]
+            envoye = notify.send_email(
+                compte.email,
+                "Wapy — réinitialiser votre mot de passe",
+                "Réinitialiser votre mot de passe Wapy\n\n" + "\n".join(lignes) + f"\n\n{url}\n",
+                notify.render_email("Réinitialiser votre mot de passe", "Vous avez demandé un nouveau mot de passe.",
+                                    lignes, "Choisir un nouveau mot de passe", url),
+            )
+            if not envoye:
+                logger.error("E-mail de réinitialisation non envoyé (%s, %s)", espace, auth.masquer_email(compte.email))
+        # Toujours la même réponse : elle ne dit pas si l'adresse a un compte.
+        return {"status": "ok"}
+
+    @app.post("/auth/reinitialiser")
+    def reinitialiser(body: ReinitialiserIn, s=Depends(db)):
+        if len(body.mot_de_passe or "") < 8:
+            raise HTTPException(status_code=400, detail="Mot de passe de 8 caractères au minimum.")
+        trouve = auth.compte_pour_reset(s, body.token)
+        if not trouve:
+            raise HTTPException(status_code=400, detail="Ce lien n'est plus valable. Demandez-en un nouveau.")
+        espace, compte = trouve
+        compte.password_hash = auth.hash_password(body.mot_de_passe)
+        if espace == "etablissement":
+            compte.must_change_password = False
+            token = auth.create_token(compte.id, compte.tenant_id)
+        else:
+            token = pont.creer_token(compte.id)
+        s.commit()
+        return {"token": token, "espace": espace}
+
+    # --- Connexion Google ---
+    #
+    # Deux routes, pas de session intermédiaire : l'espace demandé voyage dans
+    # le `state` signé, et le jeton de session repart dans le fragment de l'URL
+    # (`#token=`), que le navigateur n'envoie ni au serveur ni dans les journaux.
+
+    @app.get("/auth/google")
+    def google_debut(espace: str = "etablissement"):
+        from saas import google_login
+        if not google_login.enabled():
+            raise HTTPException(status_code=503, detail="Connexion Google non configurée (opérateur)")
+        state = auth.sign_state(0, 0, google_login.purpose(espace))
+        return RedirectResponse(google_login.auth_url(state), status_code=302)
+
+    def _state_valide(state: str, purpose: str) -> bool:
+        try:
+            auth.verify_state(state, purpose)
+            return True
+        except Exception:
+            return False
+
+    @app.get("/auth/google/callback")
+    def google_fin(code: str = "", state: str = "", s=Depends(db)):
+        from saas import google_login
+        espace = next((e for e in google_login.ESPACES if _state_valide(state, google_login.purpose(e))), None)
+        try:
+            if not espace:
+                raise ValueError("state invalide")
+            tokens = google_login.exchange_code(code)
+            p = google_login.profil(tokens.get("access_token", ""))
+            email = (p.get("email") or "").strip().lower()
+            if not email or not p.get("verified_email", p.get("email_verified")):
+                raise ValueError("adresse Google absente ou non vérifiée")
+            nom = (p.get("name") or email.split("@", 1)[0]).strip()
+            comptes = dict(auth.comptes_par_email(s, email))
+            if espace == "pont":
+                compte = comptes.get("pont") or pont.inscrire(s, nom, email, auth.gen_password(24))
+                token = pont.creer_token(compte.id)
+            else:
+                user = comptes.get("etablissement")
+                if not user:
+                    user, _ = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
+                token = auth.create_token(user.id, user.tenant_id)
+            return RedirectResponse(f"{PUBLIC_URL}/connexion-google#token={token}&espace={espace}", status_code=302)
+        except Exception:
+            logger.exception("Échec de la connexion Google")
+            page = "/developpeurs" if espace == "pont" else "/login"
+            return RedirectResponse(f"{PUBLIC_URL}{page}?google=erreur", status_code=302)
 
     @app.get("/api/me")
     def me(user=Depends(current_user), s=Depends(db)):

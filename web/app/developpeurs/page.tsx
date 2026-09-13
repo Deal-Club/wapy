@@ -1,10 +1,12 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import { pont, poserJeton } from "@/lib/pont";
+import { api, setToken } from "@/lib/api";
+import BoutonGoogle from "@/components/BoutonGoogle";
 
 /*
   Porte d'entrée du pont. Un service distinct de l'assistant : on n'y vend pas
@@ -33,17 +35,40 @@ export default function PageDeveloppeurs() {
   const [err, setErr] = useState("");
   const [envoi, setEnvoi] = useState(false);
 
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("google") === "erreur") {
+      setMode("connexion");
+      setErr("La connexion Google n'a pas abouti. Réessayez, ou utilisez votre mot de passe.");
+    }
+  }, []);
+
   async function soumettre(e: React.FormEvent) {
     e.preventDefault();
     setErr("");
     setEnvoi(true);
     try {
-      const r =
-        mode === "inscription"
-          ? await pont.inscription(nom, email, motDePasse)
-          : await pont.connexion(email, motDePasse);
-      poserJeton(r.token);
-      router.push("/developpeurs/console");
+      if (mode === "inscription") {
+        const r = await pont.inscription(nom, email, motDePasse);
+        poserJeton(r.token);
+        router.push("/developpeurs/console");
+        return;
+      }
+      try {
+        const r = await pont.connexion(email, motDePasse);
+        poserJeton(r.token);
+        router.push("/developpeurs/console");
+      } catch (e1: any) {
+        // Ces identifiants sont peut-être ceux d'un établissement : on essaie
+        // l'autre espace avant de renvoyer « identifiants invalides ». Le
+        // symétrique existe sur /login pour les comptes de pont.
+        try {
+          const r = await api.login(email, motDePasse);
+          setToken(r.token);
+          router.push("/dashboard");
+        } catch {
+          throw e1;
+        }
+      }
     } catch (e: any) {
       setErr(e.message || "Impossible de continuer.");
     } finally {
@@ -167,7 +192,20 @@ export default function PageDeveloppeurs() {
               <button type="submit" disabled={envoi} className="btn w-full">
                 {envoi ? "Un instant…" : mode === "inscription" ? "Créer mon compte" : "Se connecter"}
               </button>
+
+              {mode === "connexion" && (
+                <p className="text-right text-xs">
+                  <Link href="/mot-de-passe-oublie" className="text-brand underline">
+                    Mot de passe oublié ?
+                  </Link>
+                </p>
+              )}
             </form>
+
+            <BoutonGoogle
+              espace="pont"
+              libelle={mode === "inscription" ? "Créer mon compte avec Google" : "Se connecter avec Google"}
+            />
 
             <p className="mt-4 text-xs text-muted">
               L&apos;inscription est libre. L&apos;émission de messages, elle, attend notre

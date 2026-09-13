@@ -59,6 +59,7 @@ export default function Dashboard() {
   const [tab, setTab] = useState<Tab>("conversations");
   const [settings, setSettings] = useState<string | null>(null); // section id ou null (= dashboard)
   const [me, setMe] = useState<any | null>(null);
+  const [meErreur, setMeErreur] = useState(false);
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [notif, setNotif] = useState<{ esc: number; newRecords: number }>({ esc: 0, newRecords: 0 });
   const seenRecordsRef = useRef<number>(0);
@@ -69,7 +70,10 @@ export default function Dashboard() {
   useEffect(() => {
     if (!getToken()) { router.replace("/login"); setAuthed(false); return; }
     setAuthed(true);
-    api.me().then(setMe).catch(() => {});
+    // Profil injoignable (jeton expiré, API en panne) : on ne reste pas sur
+    // « Chargement… » sans issue. Le 401 est déjà traité par `lib/api.ts`
+    // (retour à la connexion) ; le reste affiche une sortie.
+    api.me().then(setMe).catch(() => setMeErreur(true));
     seenRecordsRef.current = Number(localStorage.getItem("wapy_seen_records") || "0");
     // Retour du flux OAuth Google : ouvrir directement les Paramètres (section RDV).
     const q = new URLSearchParams(window.location.search);
@@ -110,6 +114,14 @@ export default function Dashboard() {
 
   // Évite le "flash" du dashboard avant la redirection / le chargement du profil.
   if (authed !== true) return null;
+  if (me === null && meErreur)
+    return (
+      <main className="mx-auto max-w-md px-4 py-16 text-center">
+        <h1 className="font-display text-2xl">Impossible de charger votre compte</h1>
+        <p className="mt-2 text-sm text-muted">Votre session a peut-être expiré. Reconnectez-vous pour continuer.</p>
+        <button className="btn mt-6" onClick={() => { clearToken(); router.replace("/login"); }}>Se reconnecter</button>
+      </main>
+    );
   if (me === null) return <main className="mx-auto max-w-5xl px-4 py-10 text-sm text-muted">Chargement…</main>;
   if (me.must_change_password) return <ChangePasswordGate onDone={() => api.me().then(setMe)} />;
 

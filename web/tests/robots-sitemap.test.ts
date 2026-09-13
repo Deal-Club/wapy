@@ -12,12 +12,13 @@ import { PREUVES } from "@/content/preuves";
 /**
  * Chemins fermés aux robots. La liste correspond exactement aux routes de
  * `web/app/` qui ne sont pas des pages publiques (dashboard, onboarding,
- * admin, login, widget) et aux zones privées servies sur la même origine par
+ * admin, login, mot-de-passe-oublie, reinitialiser, connexion-google, widget)
+ * et aux zones privées servies sur la même origine par
  * le reverse-proxy (/api, /auth, /webhook, /media : cf. `deploy/Caddyfile`).
  * Relevé le 2026-08-11 ; si une route ou zone privée est ajoutée sans être
  * ajoutée ici, elle finira indexée.
  */
-const PRIVE = ["/dashboard", "/onboarding", "/admin", "/login", "/widget", "/api", "/auth", "/webhook", "/media"];
+const PRIVE = ["/dashboard", "/onboarding", "/admin", "/login", "/mot-de-passe-oublie", "/reinitialiser", "/connexion-google", "/widget", "/api", "/auth", "/webhook", "/media"];
 
 /**
  * Agents à autoriser explicitement. Chaque nom est repris de la documentation
