@@ -24,7 +24,9 @@ def _factory():
 
 
 def _client(sf):
-    return TestClient(create_app(session_factory=sf), follow_redirects=False)
+    # En https comme la production : le cookie du flux Google est `Secure`, il
+    # ne circulerait pas sur un `http://testserver`.
+    return TestClient(create_app(session_factory=sf), follow_redirects=False, base_url="https://testserver")
 
 
 def _boite(monkeypatch):
@@ -186,6 +188,21 @@ def test_google_email_non_verifie_refuse(monkeypatch):
     _google(monkeypatch, verifie=False)
     r = c.get("/auth/google?espace=etablissement")
     r = c.get(f"/auth/google/callback?code=abc&state={_state_depuis(r.headers['location'])}")
+    assert r.status_code == 302 and "google=erreur" in r.headers["location"]
+    assert sf().query(models.User).count() == 0
+
+
+def test_google_retour_depuis_un_autre_navigateur_refuse(monkeypatch):
+    """Login CSRF : un `state` valide mais lancé par un autre navigateur (pas
+    de cookie, ou un autre) ne doit ouvrir aucune session."""
+    sf = _factory()
+    _google(monkeypatch)
+    attaquant = _client(sf)
+    r = attaquant.get("/auth/google?espace=etablissement")
+    state = _state_depuis(r.headers["location"])
+
+    victime = _client(sf)
+    r = victime.get(f"/auth/google/callback?code=abc&state={state}")
     assert r.status_code == 302 and "google=erreur" in r.headers["location"]
     assert sf().query(models.User).count() == 0
 

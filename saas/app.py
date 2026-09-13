@@ -369,28 +369,39 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     # le `state` signé, et le jeton de session repart dans le fragment de l'URL
     # (`#token=`), que le navigateur n'envoie ni au serveur ni dans les journaux.
 
+    # Le `state` est signé, mais une signature valide ne dit pas QUI a lancé le
+    # flux. Un cookie posé au départ et relu au retour lie le flux au navigateur
+    # qui l'a commencé : le retour d'un flux lancé par un tiers est refusé.
+    COOKIE_NONCE = "wapy_google_nonce"
+
     @app.get("/auth/google")
     def google_debut(espace: str = "etablissement"):
+        import secrets as _secrets
         from saas import google_login
         if not google_login.enabled():
             raise HTTPException(status_code=503, detail="Connexion Google non configurée (opérateur)")
-        state = auth.sign_state(0, 0, google_login.purpose(espace))
-        return RedirectResponse(google_login.auth_url(state), status_code=302)
+        nonce = _secrets.token_urlsafe(32)
+        state = auth.sign_state(0, 0, google_login.purpose(espace), nonce=nonce)
+        rep = RedirectResponse(google_login.auth_url(state), status_code=302)
+        rep.set_cookie(COOKIE_NONCE, nonce, max_age=auth.STATE_TTL, httponly=True, samesite="lax",
+                       secure=PUBLIC_URL.startswith("https://"), path="/auth/google")
+        return rep
 
-    def _state_valide(state: str, purpose: str) -> bool:
+    def _state_valide(state: str, purpose: str, nonce: str) -> bool:
         try:
-            auth.verify_state(state, purpose)
-            return True
+            d = auth.verify_state(state, purpose)
         except Exception:
             return False
+        return bool(nonce) and d.get("nonce") == nonce
 
     @app.get("/auth/google/callback")
-    def google_fin(code: str = "", state: str = "", s=Depends(db)):
+    def google_fin(request: Request, code: str = "", state: str = "", s=Depends(db)):
         from saas import google_login
-        espace = next((e for e in google_login.ESPACES if _state_valide(state, google_login.purpose(e))), None)
+        nonce = request.cookies.get(COOKIE_NONCE, "")
+        espace = next((e for e in google_login.ESPACES if _state_valide(state, google_login.purpose(e), nonce)), None)
         try:
             if not espace:
-                raise ValueError("state invalide")
+                raise ValueError("state invalide ou flux lancé depuis un autre navigateur")
             tokens = google_login.exchange_code(code)
             p = google_login.profil(tokens.get("access_token", ""))
             email = (p.get("email") or "").strip().lower()
@@ -406,11 +417,13 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 if not user:
                     user, _ = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
                 token = auth.create_token(user.id, user.tenant_id)
-            return RedirectResponse(f"{PUBLIC_URL}/connexion-google#token={token}&espace={espace}", status_code=302)
+            rep = RedirectResponse(f"{PUBLIC_URL}/connexion-google#token={token}&espace={espace}", status_code=302)
         except Exception:
             logger.exception("Échec de la connexion Google")
             page = "/developpeurs" if espace == "pont" else "/login"
-            return RedirectResponse(f"{PUBLIC_URL}{page}?google=erreur", status_code=302)
+            rep = RedirectResponse(f"{PUBLIC_URL}{page}?google=erreur", status_code=302)
+        rep.delete_cookie(COOKIE_NONCE, path="/auth/google")
+        return rep
 
     @app.get("/api/me")
     def me(user=Depends(current_user), s=Depends(db)):

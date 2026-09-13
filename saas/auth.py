@@ -69,11 +69,20 @@ def decode_token(token: str) -> dict:
 STATE_TTL = 600  # 10 min : durée d'un aller-retour OAuth
 
 
-def sign_state(tenant_id: int, user_id: int, purpose: str, now: int | None = None) -> str:
-    """Jeton court signé transporté dans un flux OAuth (paramètre `state`)."""
+def sign_state(tenant_id: int, user_id: int, purpose: str, now: int | None = None,
+               nonce: str = "") -> str:
+    """Jeton court signé transporté dans un flux OAuth (paramètre `state`).
+
+    `nonce` : valeur aléatoire également posée dans un cookie du navigateur qui
+    lance le flux. Au retour, les deux doivent coïncider : sans cela, un tiers
+    pourrait faire ouvrir à quelqu'un d'autre le retour de SON propre flux, et
+    lui faire porter sa session (login CSRF).
+    """
     now = now or int(time.time())
     payload = {"tid": tenant_id, "uid": user_id, "purpose": purpose,
                "iat": now, "exp": now + STATE_TTL}
+    if nonce:
+        payload["nonce"] = nonce
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
 
 
