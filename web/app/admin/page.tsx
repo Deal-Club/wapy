@@ -81,7 +81,7 @@ export default function Admin() {
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-8">
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-y-3">
         <div>
           <div className="font-display text-2xl font-semibold text-brand">Wapy · Admin</div>
           <p className="text-sm text-muted">

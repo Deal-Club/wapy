@@ -131,12 +131,12 @@ export default function Dashboard() {
 
   return (
     <main className="mx-auto max-w-5xl px-4 py-8">
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-y-3">
         <button className="flex items-center gap-2 font-display text-2xl font-semibold text-brand" onClick={() => setSettings(null)}>
           <WapyMarque className="h-7 w-7" />
           Wapy
         </button>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {me?.is_admin && (
             <a className="btn-ghost text-sm" href="/admin">Admin</a>
           )}

@@ -19,16 +19,19 @@ h1, h2, h3 {
 }
 
 @layer components {
+  /* `whitespace-nowrap` + `shrink-0` : un libellé de bouton ne se coupe jamais.
+     Sur un téléphone, « Se connecter » passait sur deux lignes dans l'en-tête
+     et décalait le bouton voisin. */
   .btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-full bg-brand px-5 py-2.5 font-medium text-white shadow-soft transition
+    @apply inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-brand px-5 py-2.5 font-medium text-white shadow-soft transition
            hover:bg-brand-dark hover:shadow-lift active:translate-y-px disabled:opacity-50 disabled:hover:bg-brand;
   }
   .btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 rounded-full border border-line bg-surface px-4 py-2.5 font-medium text-ink transition
+    @apply inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full border border-line bg-surface px-4 py-2.5 font-medium text-ink transition
            hover:border-brand/40 hover:text-brand;
   }
   .btn-emerald {
-    @apply inline-flex items-center justify-center gap-2 rounded-full bg-emerald px-5 py-2.5 font-medium text-white shadow-soft transition hover:bg-emerald-dark;
+    @apply inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-emerald px-5 py-2.5 font-medium text-white shadow-soft transition hover:bg-emerald-dark;
   }
   .input {
     @apply w-full rounded-xl border border-line bg-surface px-3.5 py-2.5 text-ink outline-none transition
