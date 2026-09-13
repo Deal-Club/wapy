@@ -65,7 +65,7 @@ const nextConfig = {
     // Doit rester aligné sur `@backend` du Caddyfile : ce qui va à l'API en
     // production doit y aller aussi en local, sinon un chemin marche d'un côté
     // et pas de l'autre.
-    return ["/api/:path*", "/auth/:path*", "/pont/:path*", "/webhook", "/webhook/:path*", "/media/:path*"].map(
+    return ["/api/:path*", "/auth/:path*", "/pont/:path*", "/webhook", "/webhook/:path*", "/media/:path*", "/health"].map(
       (source) => ({ source, destination: `${api}${source}` })
     );
   },

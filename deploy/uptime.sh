@@ -16,7 +16,7 @@ SAUVE_COEUR="$ETATS/derniere-sauvegarde.txt"
 COPIE_COEUR="$ETATS/derniere-copie-distante.txt"
 DEST_FILE="/etc/wapy/offsite-dest.txt"
 SEUIL_SAUVEGARDE_H=30            # le cron tourne à 3 h : 30 h tolèrent un décalage
-URL="https://wapy.pro/api/widget/config?k=ping"  # exerce l'API
+URL="https://wapy.pro/health"  # l'API, via Caddy (cf. deploy/Caddyfile)
 [ -f "$DIR/.uptime_env" ] && . "$DIR/.uptime_env"
 : "${TG_TOKEN:=}" "${TG_CHAT:=}"
 

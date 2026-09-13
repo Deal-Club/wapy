@@ -6,6 +6,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import AuthNav from "@/components/AuthNav";
+import MenuMobile from "@/components/MenuMobile";
 import { iconeSecteur } from "@/components/IconesSecteur";
 import Reveal from "@/components/Reveal";
 import SiteFooter from "@/components/SiteFooter";
@@ -220,6 +221,16 @@ const ETAPES = [
   },
 ];
 
+// Une seule liste pour la barre (`md` et plus) et le menu mobile : les deux
+// ne peuvent pas diverger.
+const LIENS_NAV = [
+  { href: "#fonctionnalites", libelle: "Fonctionnalités" },
+  { href: "#etapes", libelle: "Comment ça marche" },
+  { href: "#secteurs", libelle: "Secteurs" },
+  { href: "/blog", libelle: "Blog" },
+  { href: "#faq", libelle: "FAQ" },
+];
+
 export default function Landing() {
   // Liens contextuels vers les silos pays, secteur et comparatif. L'accueil est
   // la page la plus forte du site : c'est d'ici que ces pages tirent l'essentiel
@@ -243,14 +254,17 @@ export default function Landing() {
             Wapy
           </Link>
           <div className="hidden items-center gap-6 text-sm text-muted md:flex">
-            <a href="#fonctionnalites" className="hover:text-ink">Fonctionnalités</a>
-            <a href="#etapes" className="hover:text-ink">Comment ça marche</a>
-            <a href="#secteurs" className="hover:text-ink">Secteurs</a>
-            <Link href="/blog" className="hover:text-ink">Blog</Link>
-            <a href="#faq" className="hover:text-ink">FAQ</a>
+            {LIENS_NAV.map((l) =>
+              l.href.startsWith("#") ? (
+                <a key={l.href} href={l.href} className="hover:text-ink">{l.libelle}</a>
+              ) : (
+                <Link key={l.href} href={l.href} className="hover:text-ink">{l.libelle}</Link>
+              ),
+            )}
           </div>
           <div className="flex items-center gap-2">
             <AuthNav />
+            <MenuMobile entrees={LIENS_NAV} />
           </div>
         </nav>
       </header>
