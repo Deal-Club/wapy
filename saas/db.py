@@ -27,7 +27,31 @@ engine = make_engine()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
 
+RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def migrer(url: str | None = None) -> None:
+    """Amène la base au dernier schéma (`alembic upgrade head`).
+
+    `create_all` ne modifie jamais une table existante : le premier ajout de
+    colonne aurait fait tomber l'API au démarrage en production. Les révisions
+    vivent dans `migrations/versions/` et savent partir d'une base créée par
+    l'ancien `create_all` comme d'une base vide.
+    """
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(os.path.join(RACINE, "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(RACINE, "migrations"))
+    cfg.set_main_option("sqlalchemy.url", (url or DATABASE_URL).replace("%", "%%"))
+    command.upgrade(cfg, "head")
+
+
 def init_db(eng=None):
-    """Crée les tables si absentes (migrations Alembic à ajouter plus tard)."""
+    """Schéma à jour au démarrage de l'API. Un moteur explicite (tests) est
+    créé tel quel, sans passer par les migrations."""
     import saas.models  # noqa: F401  (enregistre les modèles sur Base)
-    Base.metadata.create_all(eng or engine)
+    if eng is not None:
+        Base.metadata.create_all(eng)
+        return
+    migrer()

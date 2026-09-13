@@ -1,0 +1,68 @@
+"""Migrations Alembic : partir d'une base vide comme d'une base créée par
+l'ancien `create_all`, sans les colonnes ajoutées depuis."""
+import sqlalchemy as sa
+
+from saas import db
+
+
+def _url(tmp_path, nom="wapy.db") -> str:
+    return "sqlite:///" + str(tmp_path / nom).replace("\\", "/")
+
+
+def _colonnes(url, table) -> set[str]:
+    eng = sa.create_engine(url)
+    try:
+        return {c["name"] for c in sa.inspect(eng).get_columns(table)}
+    finally:
+        eng.dispose()
+
+
+def test_base_vide_arrive_au_schema_courant(tmp_path):
+    url = _url(tmp_path)
+    db.migrer(url)
+    eng = sa.create_engine(url)
+    tables = set(sa.inspect(eng).get_table_names())
+    eng.dispose()
+    assert {"tenants", "users", "pont_apps", "alembic_version"} <= tables
+    assert {"email_verifie_le", "session_version"} <= _colonnes(url, "users")
+    assert {"email_verifie_le", "session_version"} <= _colonnes(url, "pont_apps")
+
+
+def test_base_ancienne_recoit_les_colonnes_et_les_comptes_sont_tenus_verifies(tmp_path):
+    """La production : tables d'avant Alembic, pas de `alembic_version`."""
+    url = _url(tmp_path)
+    eng = sa.create_engine(url)
+    with eng.begin() as c:
+        c.execute(sa.text("CREATE TABLE tenants (id INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, slug VARCHAR(255))"))
+        c.execute(sa.text(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, email VARCHAR(255) NOT NULL, "
+            "password_hash VARCHAR(255) NOT NULL, role VARCHAR(50), must_change_password BOOLEAN, created_at DATETIME)"
+        ))
+        c.execute(sa.text(
+            "CREATE TABLE pont_apps (id INTEGER PRIMARY KEY, nom VARCHAR(120) NOT NULL, email VARCHAR(255) NOT NULL, "
+            "password_hash VARCHAR(255) NOT NULL, statut VARCHAR(20), session_name VARCHAR(80))"
+        ))
+        c.execute(sa.text("INSERT INTO tenants (id, name, slug) VALUES (1, 'T', 't')"))
+        c.execute(sa.text("INSERT INTO users (id, tenant_id, email, password_hash, role) VALUES (1, 1, 'a@b.com', 'h', 'owner')"))
+        c.execute(sa.text("INSERT INTO pont_apps (id, nom, email, password_hash, statut, session_name) VALUES (1, 'A', 'd@b.com', 'h', 'actif', 'pont1')"))
+    eng.dispose()
+
+    db.migrer(url)
+
+    assert {"email_verifie_le", "session_version"} <= _colonnes(url, "users")
+    eng = sa.create_engine(url)
+    with eng.connect() as c:
+        u = c.execute(sa.text("SELECT email_verifie_le, session_version FROM users WHERE id = 1")).one()
+        p = c.execute(sa.text("SELECT email_verifie_le, session_version FROM pont_apps WHERE id = 1")).one()
+        version = c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
+    eng.dispose()
+    assert u[0] is not None and u[1] == 1
+    assert p[0] is not None and p[1] == 1
+    assert version == "0002"
+
+
+def test_migrer_deux_fois_est_sans_effet(tmp_path):
+    url = _url(tmp_path)
+    db.migrer(url)
+    db.migrer(url)
+    assert {"email_verifie_le", "session_version"} <= _colonnes(url, "users")

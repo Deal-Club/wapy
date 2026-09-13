@@ -45,6 +45,12 @@ class User(Base):
     password_hash = Column(String(255), nullable=False)
     role = Column(String(50), default="owner")
     must_change_password = Column(Boolean, default=False)  # mot de passe auto-généré à changer
+    # Date du clic sur le lien reçu à l'inscription. Tant qu'elle est vide, le
+    # compte ne connecte pas de numéro WhatsApp : sans cela, n'importe qui peut
+    # ouvrir un compte au nom d'autrui (cf. migration 0002).
+    email_verifie_le = Column(DateTime)
+    # Portée par chaque jeton de session ; l'incrémenter les invalide tous.
+    session_version = Column(Integer, default=1, server_default="1", nullable=False)
     created_at = Column(DateTime, server_default=func.now())
 
 
@@ -253,6 +259,9 @@ class PontApp(Base):
     nom = Column(String(120), nullable=False)
     email = Column(String(255), unique=True, nullable=False)
     password_hash = Column(String(255), nullable=False, default="")
+    # Memes roles que sur `User` : adresse verifiee, sessions revocables.
+    email_verifie_le = Column(DateTime)
+    session_version = Column(Integer, default=1, server_default="1", nullable=False)
     # Conditions d'utilisation : tant qu'elles ne sont pas acceptees, aucun envoi.
     # Horodatage et non booleen : en cas de litige, la question est « quand », pas
     # « si ». La version acceptee est figee pour que reediter le texte n'efface
