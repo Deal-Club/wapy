@@ -8,6 +8,7 @@ import InstallPrompt from "@/components/InstallPrompt";
 import WapyMarque from "@/components/WapyMarque";
 import PanneauAuth from "@/components/gabarit/PanneauAuth";
 import BoutonGoogle from "@/components/BoutonGoogle";
+import ChampMotDePasse from "@/components/ChampMotDePasse";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -113,7 +114,7 @@ export default function LoginPage() {
                     Mot de passe oublié ?
                   </Link>
                 </div>
-                <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" />
+                <ChampMotDePasse value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" />
               </div>
               {err && (
                 <p className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">

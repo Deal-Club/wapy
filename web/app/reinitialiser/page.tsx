@@ -5,6 +5,7 @@ import Link from "next/link";
 import { api, setToken } from "@/lib/api";
 import { poserJeton } from "@/lib/pont";
 import WapyMarque from "@/components/WapyMarque";
+import ChampMotDePasse from "@/components/ChampMotDePasse";
 
 /**
  * Arrivée depuis le lien reçu par e-mail (`?token=`). Le jeton est lu depuis
@@ -77,9 +78,7 @@ export default function PageReinitialiser() {
             <form onSubmit={submit} className="mt-6 space-y-4">
               <div>
                 <label className="label">Nouveau mot de passe</label>
-                <input
-                  className="input"
-                  type="password"
+                <ChampMotDePasse
                   value={mdp}
                   onChange={(e) => setMdp(e.target.value)}
                   required
@@ -90,9 +89,7 @@ export default function PageReinitialiser() {
               </div>
               <div>
                 <label className="label">Confirmez-le</label>
-                <input
-                  className="input"
-                  type="password"
+                <ChampMotDePasse
                   value={confirmation}
                   onChange={(e) => setConfirmation(e.target.value)}
                   required

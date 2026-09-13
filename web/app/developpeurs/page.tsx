@@ -7,6 +7,7 @@ import SiteFooter from "@/components/SiteFooter";
 import { pont, poserJeton } from "@/lib/pont";
 import { api, setToken } from "@/lib/api";
 import BoutonGoogle from "@/components/BoutonGoogle";
+import ChampMotDePasse from "@/components/ChampMotDePasse";
 
 /*
   Porte d'entrée du pont. Un service distinct de l'assistant : on n'y vend pas
@@ -176,15 +177,17 @@ export default function PageDeveloppeurs() {
               </label>
               <label className="block text-sm">
                 <span className="text-muted">Mot de passe</span>
-                <input
-                  required
-                  type="password"
-                  minLength={8}
-                  value={motDePasse}
-                  onChange={(e) => setMotDePasse(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-line bg-cream px-3 py-2"
-                  placeholder="8 caractères au minimum"
-                />
+                <div className="mt-1">
+                  <ChampMotDePasse
+                    required
+                    minLength={8}
+                    value={motDePasse}
+                    onChange={(e) => setMotDePasse(e.target.value)}
+                    autoComplete={mode === "inscription" ? "new-password" : "current-password"}
+                    className="w-full rounded-lg border border-line bg-cream px-3 py-2"
+                    placeholder="8 caractères au minimum"
+                  />
+                </div>
               </label>
 
               {err && <p className="text-sm text-red-600">{err}</p>}

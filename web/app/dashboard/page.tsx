@@ -14,6 +14,7 @@ import StaffAlertVerify from "@/components/StaffAlertVerify";
 import Suggestions from "@/components/Suggestions";
 import InstallPrompt from "@/components/InstallPrompt";
 import WapyMarque from "@/components/WapyMarque";
+import ChampMotDePasse from "@/components/ChampMotDePasse";
 
 type Tab = "conversations" | "records" | "rdv" | "usage";
 const ALL_TABS: { id: Tab; label: string }[] = [
@@ -1172,11 +1173,11 @@ function ChangePasswordGate({ onDone }: { onDone: () => void }) {
         </div>
         <div>
           <div className="label">Nouveau mot de passe</div>
-          <input className="input w-full" type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="••••••••" />
+          <ChampMotDePasse value={pw} onChange={(e) => setPw(e.target.value)} placeholder="••••••••" autoComplete="new-password" />
         </div>
         <div>
           <div className="label">Confirmer</div>
-          <input className="input w-full" type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} placeholder="••••••••" />
+          <ChampMotDePasse value={pw2} onChange={(e) => setPw2(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submit()} placeholder="••••••••" autoComplete="new-password" />
         </div>
         <button className="btn w-full" onClick={submit} disabled={busy}>{busy ? "…" : "Valider et continuer"}</button>
         {msg && <p className="text-sm text-brand">{msg}</p>}

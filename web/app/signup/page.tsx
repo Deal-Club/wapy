@@ -6,6 +6,7 @@ import { api, setToken, getToken } from "@/lib/api";
 import WapyMarque from "@/components/WapyMarque";
 import PanneauAuth from "@/components/gabarit/PanneauAuth";
 import BoutonGoogle from "@/components/BoutonGoogle";
+import ChampMotDePasse from "@/components/ChampMotDePasse";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -78,7 +79,7 @@ export default function SignupPage() {
               </div>
               <div>
                 <label className="label">Mot de passe</label>
-                <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={6} />
+                <ChampMotDePasse value={password} onChange={(e) => setPassword(e.target.value)} required minLength={6} autoComplete="new-password" />
                 <p className="mt-1.5 text-xs text-muted">Six caractères au minimum.</p>
               </div>
               {err && (
