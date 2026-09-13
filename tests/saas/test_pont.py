@@ -54,6 +54,7 @@ def _app_pont(s, **kw):
         password_hash="x",
         conditions_le=kw.get("conditions_le", datetime.utcnow()),
         conditions_version=kw.get("conditions_version", pont.CONDITIONS_VERSION),
+        email_verifie_le=kw.get("email_verifie_le", datetime.utcnow()),
         prefixe_cle=prefixe, cle_hash=empreinte_cle,
         session_name=kw.get("session_name", "pont1"),
         statut=kw.get("statut", "actif"),
@@ -90,10 +91,18 @@ def _corps(dest="+22990000001", texte="Paiement recu : 50 000 FCFA."):
 
 # --- Parcours du developpeur ----------------------------------------------
 
-def _inscrire(c, email="dev@app.bj"):
+def _inscrire(c, email="dev@app.bj", verifie=True):
     r = c.post("/pont/auth/inscription",
                json={"nom": "Gestion scolaire", "email": email, "mot_de_passe": "motdepasse1"})
     assert r.status_code == 200, r.text
+    if verifie:
+        # La vérification de l'adresse a ses propres tests (test_auth_compte) ;
+        # ici on la tient pour faite, sinon chaque verrou testé buterait dessus.
+        from datetime import datetime
+        s = c.app.state.session_factory()
+        s.query(models.PontApp).filter_by(email=email.lower()).one().email_verifie_le = datetime.utcnow()
+        s.commit()
+        s.close()
     return r.json()["token"], r.json()["compte"]
 
 

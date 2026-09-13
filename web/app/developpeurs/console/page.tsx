@@ -5,6 +5,7 @@ import Link from "next/link";
 import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import { pont, jeton, oublierJeton, EXPLICATION_BLOCAGE, type Compte } from "@/lib/pont";
+import BandeauVerification from "@/components/BandeauVerification";
 
 /*
   Console du développeur. Trois verrous à lever, dans l'ordre : accepter les
@@ -111,16 +112,35 @@ export default function ConsoleDeveloppeur() {
       <main className="mx-auto max-w-3xl px-4 py-10">
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <h1 className="font-display text-2xl font-bold">{compte.nom}</h1>
-          <button
-            onClick={() => {
-              oublierJeton();
-              router.push("/developpeurs");
-            }}
-            className="text-sm text-muted hover:text-ink"
-          >
-            Se déconnecter
-          </button>
+          <span className="flex flex-wrap gap-4">
+            <button
+              onClick={() => {
+                oublierJeton();
+                router.push("/developpeurs");
+              }}
+              className="text-sm text-muted hover:text-ink"
+            >
+              Se déconnecter
+            </button>
+            <button
+              title="Ferme aussi les sessions ouvertes ailleurs"
+              onClick={async () => {
+                try { await pont.revoquerSessions(); } catch { /* jeton local effacé quoi qu'il arrive */ }
+                oublierJeton();
+                router.push("/developpeurs");
+              }}
+              className="text-sm text-muted hover:text-ink"
+            >
+              Se déconnecter partout
+            </button>
+          </span>
         </div>
+
+        {compte.email_verifie === false && (
+          <div className="mt-5">
+            <BandeauVerification email={compte.email} quoi="générer votre clé d'API" />
+          </div>
+        )}
 
         {/* État global, en premier : la question du développeur est « est-ce que
             ça marche », et la réponse doit être visible sans faire défiler. */}

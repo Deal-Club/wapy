@@ -2,6 +2,7 @@
 import os
 import re
 import time
+from datetime import datetime
 
 import bcrypt
 import jwt
@@ -56,10 +57,37 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
-def create_token(user_id: int, tenant_id: int, now: int | None = None) -> str:
+# Un jeton plus vieux que cela est remplacé par `/api/me` : qui revient chaque
+# jour n'est jamais déconnecté, qui s'absente un mois doit se reconnecter.
+RENOUVELLEMENT_APRES = 60 * 60 * 24
+
+
+def create_token(user_id: int, tenant_id: int, now: int | None = None, sv: int = 1) -> str:
+    """`sv` : version de session du compte. Un jeton dont la version n'est
+    plus celle du compte est refusé (déconnexion de partout, réinitialisation)."""
     now = now or int(time.time())
-    payload = {"uid": user_id, "tid": tenant_id, "iat": now, "exp": now + TOKEN_TTL}
+    payload = {"uid": user_id, "tid": tenant_id, "sv": sv, "iat": now, "exp": now + TOKEN_TTL}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+def token_pour(user, now: int | None = None) -> str:
+    return create_token(user.id, user.tenant_id, now=now, sv=user.session_version or 1)
+
+
+def session_valide(claims: dict, compte) -> bool:
+    """Les jetons émis avant la colonne `session_version` n'ont pas de `sv` :
+    ils valent 1, la version de départ. Personne n'est déconnecté par le déploiement."""
+    return int(claims.get("sv", 1)) == int(compte.session_version or 1)
+
+
+def a_renouveler(claims: dict, now: int | None = None) -> bool:
+    now = now or int(time.time())
+    return now - int(claims.get("iat", now)) > RENOUVELLEMENT_APRES
+
+
+def revoquer_sessions(compte) -> None:
+    """Invalide tous les jetons du compte. Le prochain jeton émis porte la nouvelle version."""
+    compte.session_version = int(compte.session_version or 1) + 1
 
 
 def decode_token(token: str) -> dict:
@@ -133,6 +161,40 @@ def compte_pour_reset(session, token: str):
     return d["esp"], compte
 
 
+# --- Vérification de l'adresse ----------------------------------------------
+#
+# Un lien signé, envoyé à l'inscription, lié à l'adresse du moment : si
+# l'adresse du compte changeait entre-temps, le lien ne vaudrait plus rien.
+
+VERIF_TTL = 3 * 24 * 3600
+
+
+def sign_verification(espace: str, compte_id: int, email: str, now: int | None = None) -> str:
+    now = now or int(time.time())
+    payload = {"purpose": "verif", "esp": espace, "cid": compte_id, "email": (email or "").lower(),
+               "iat": now, "exp": now + VERIF_TTL}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
+
+
+def compte_pour_verification(session, token: str):
+    """`(espace, compte)` visé par un lien de vérification valide, sinon None."""
+    try:
+        d = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])
+    except Exception:
+        return None
+    if d.get("purpose") != "verif" or d.get("esp") not in ESPACES:
+        return None
+    modele = models.User if d["esp"] == "etablissement" else models.PontApp
+    compte = session.get(modele, d.get("cid"))
+    if not compte or (compte.email or "").lower() != d.get("email"):
+        return None
+    return d["esp"], compte
+
+
+def est_verifie(compte) -> bool:
+    return bool(getattr(compte, "email_verifie_le", None))
+
+
 def comptes_par_email(session, email: str) -> list:
     """Tous les comptes portant cette adresse, dans les deux espaces.
 
@@ -174,9 +236,13 @@ def create_agent(session, tenant_id: int, email: str, password: str, must_change
     email = email.strip().lower()
     if session.query(models.User).filter_by(email=email).first():
         raise SignupError("email déjà utilisé")
+    # Invité par le propriétaire, qui répond de l'adresse : pas de lien à
+    # cliquer. Un agent ne peut de toute façon rien faire de ce que la
+    # vérification protège (connecter un numéro, émettre une clé).
     user = models.User(
         tenant_id=tenant_id, email=email, password_hash=hash_password(password),
         role="agent", must_change_password=must_change,
+        email_verifie_le=datetime.utcnow(),
     )
     session.add(user)
     session.commit()

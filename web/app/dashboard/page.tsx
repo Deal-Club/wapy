@@ -15,6 +15,7 @@ import Suggestions from "@/components/Suggestions";
 import InstallPrompt from "@/components/InstallPrompt";
 import WapyMarque from "@/components/WapyMarque";
 import ChampMotDePasse from "@/components/ChampMotDePasse";
+import BandeauVerification from "@/components/BandeauVerification";
 
 type Tab = "conversations" | "records" | "rdv" | "usage";
 const ALL_TABS: { id: Tab; label: string }[] = [
@@ -150,8 +151,23 @@ export default function Dashboard() {
             </button>
           )}
           <button className="btn-ghost text-sm" onClick={() => { clearToken(); router.replace("/login"); }}>Déconnexion</button>
+          <button
+            className="btn-ghost text-sm"
+            title="Ferme aussi les sessions ouvertes sur vos autres appareils"
+            onClick={async () => {
+              try { await api.revoquerSessions(); } catch { /* le jeton local est de toute façon effacé */ }
+              clearToken();
+              router.replace("/login");
+            }}
+          >
+            Déconnexion partout
+          </button>
         </div>
       </div>
+
+      {me.email_verifie === false && (
+        <BandeauVerification email={me.email} quoi="connecter votre numéro WhatsApp" />
+      )}
 
       {settings && isOwner ? (
         <SettingsView section={settings} setSection={setSettings} onExit={() => setSettings(null)} />

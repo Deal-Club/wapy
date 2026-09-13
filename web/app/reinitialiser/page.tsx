@@ -6,6 +6,7 @@ import { api, setToken } from "@/lib/api";
 import { poserJeton } from "@/lib/pont";
 import WapyMarque from "@/components/WapyMarque";
 import ChampMotDePasse from "@/components/ChampMotDePasse";
+import { destination } from "@/lib/connexion";
 
 /**
  * Arrivée depuis le lien reçu par e-mail (`?token=`). Le jeton est lu depuis
@@ -39,13 +40,9 @@ export default function PageReinitialiser() {
     setLoading(true);
     try {
       const r = await api.reinitialiser(token || "", mdp);
-      if (r.espace === "pont") {
-        poserJeton(r.token);
-        router.replace("/developpeurs/console");
-      } else {
-        setToken(r.token);
-        router.replace("/dashboard");
-      }
+      if (r.espace === "pont") poserJeton(r.token);
+      else setToken(r.token);
+      router.replace(destination(r.espace));
     } catch (e: any) {
       setErr(e.message || "Ce lien n'est plus valable.");
     } finally {

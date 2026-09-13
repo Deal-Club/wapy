@@ -49,6 +49,7 @@ const json = (corps: unknown): RequestInit => ({
 export type Compte = {
   nom: string;
   email: string;
+  email_verifie: boolean;
   statut: "en_attente" | "actif" | "suspendu";
   peut_emettre: boolean;
   blocage: string;
@@ -64,7 +65,16 @@ export const pont = {
     req("/pont/auth/inscription", json({ nom, email, mot_de_passe })),
   connexion: (email: string, mot_de_passe: string) =>
     req("/pont/auth/connexion", json({ email, mot_de_passe })),
-  compte: (): Promise<Compte> => req("/pont/v1/compte"),
+  compte: async (): Promise<Compte> => {
+    const r = await req("/pont/v1/compte");
+    if (r?.token_renouvele) poserJeton(r.token_renouvele);
+    return r;
+  },
+  revoquerSessions: async () => {
+    const r = await req("/pont/v1/sessions/revoquer", { method: "POST" });
+    if (r?.token) poserJeton(r.token);
+    return r;
+  },
   accepterConditions: (): Promise<Compte> => req("/pont/v1/conditions", { method: "POST" }),
   nouvelleCle: (): Promise<{ cle: string; prefixe: string; avertissement: string }> =>
     req("/pont/v1/cle", { method: "POST" }),
@@ -85,6 +95,7 @@ export const pont = {
 
 /** Ce que le blocage veut dire, en français, pour la personne qui le lit. */
 export const EXPLICATION_BLOCAGE: Record<string, string> = {
+  "email-non-verifie": "Confirmez votre adresse e-mail (lien reçu à l'inscription) pour continuer.",
   "conditions-non-acceptees": "Acceptez les conditions d'utilisation pour continuer.",
   "compte-non-valide": "Votre compte attend notre validation. Vous pouvez déjà tout préparer.",
   "compte-suspendu": "Votre compte a été suspendu. Écrivez-nous pour en connaître la raison.",

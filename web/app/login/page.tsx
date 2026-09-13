@@ -9,6 +9,7 @@ import WapyMarque from "@/components/WapyMarque";
 import PanneauAuth from "@/components/gabarit/PanneauAuth";
 import BoutonGoogle from "@/components/BoutonGoogle";
 import ChampMotDePasse from "@/components/ChampMotDePasse";
+import { seConnecter, destination, messagesDepuisRequete } from "@/lib/connexion";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -19,9 +20,9 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    if (q.get("expire")) setInfo("Votre session a expiré. Reconnectez-vous pour continuer.");
-    if (q.get("google") === "erreur") setErr("La connexion Google n'a pas abouti. Réessayez, ou utilisez votre mot de passe.");
+    const m = messagesDepuisRequete(window.location.search);
+    if (m.info) setInfo(m.info);
+    if (m.erreur) setErr(m.erreur);
 
     // Déjà connecté (ex. retour arrière) -> on renvoie au tableau de bord.
     // Seulement si le jeton est encore accepté par l'API : un jeton expiré
@@ -37,24 +38,15 @@ export default function LoginPage() {
     setErr("");
     setLoading(true);
     try {
-      try {
-        const r = await api.login(email, password);
-        setToken(r.token);
-        router.replace("/dashboard");
-      } catch (e1: any) {
-        // Un compte développeur (pont) n'est pas un établissement : il vit
-        // dans une autre table, et la page /developpeurs est la sienne. Mais
-        // le lien « Connexion » du site mène ici, et plusieurs développeurs y
-        // ont lu « identifiants invalides » avec de bons identifiants. On
-        // essaie donc l'autre espace avant de refuser.
-        try {
-          const r = await pont.connexion(email, password);
-          poserJeton(r.token);
-          router.replace("/developpeurs/console");
-        } catch {
-          throw e1;
-        }
-      }
+      // Un compte développeur (pont) n'est pas un établissement : il vit dans
+      // une autre table, et la page /developpeurs est la sienne. Mais le lien
+      // « Connexion » du site mène ici, et plusieurs développeurs y ont lu
+      // « identifiants invalides » avec de bons identifiants. `seConnecter`
+      // essaie donc l'autre espace avant de refuser.
+      const s = await seConnecter(email, password, { etablissement: api.login, pont: pont.connexion });
+      if (s.espace === "pont") poserJeton(s.token);
+      else setToken(s.token);
+      router.replace(destination(s.espace));
     } catch (e: any) {
       setErr(e.message || "Erreur");
     } finally {

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { setToken } from "@/lib/api";
 import { poserJeton } from "@/lib/pont";
+import { sessionDepuisFragment, destination } from "@/lib/connexion";
 
 /**
  * Point d'arrivée de la connexion Google.
@@ -19,21 +20,15 @@ export default function PageConnexionGoogle() {
   const [rate, setRate] = useState(false);
 
   useEffect(() => {
-    const frag = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-    const token = frag.get("token") || "";
-    const espace = frag.get("espace") || "etablissement";
-    if (!token) {
+    const s = sessionDepuisFragment(window.location.hash);
+    if (!s) {
       setRate(true);
       return;
     }
     history.replaceState(null, "", window.location.pathname);
-    if (espace === "pont") {
-      poserJeton(token);
-      router.replace("/developpeurs/console");
-    } else {
-      setToken(token);
-      router.replace("/dashboard");
-    }
+    if (s.espace === "pont") poserJeton(s.token);
+    else setToken(s.token);
+    router.replace(destination(s.espace));
   }, [router]);
 
   if (!rate) return <main className="mx-auto max-w-md px-4 py-16 text-center text-sm text-muted">Connexion…</main>;

@@ -6,6 +6,7 @@ import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import { pont, poserJeton } from "@/lib/pont";
 import { api, setToken } from "@/lib/api";
+import { seConnecter, destination, messagesDepuisRequete } from "@/lib/connexion";
 import BoutonGoogle from "@/components/BoutonGoogle";
 import ChampMotDePasse from "@/components/ChampMotDePasse";
 
@@ -37,9 +38,10 @@ export default function PageDeveloppeurs() {
   const [envoi, setEnvoi] = useState(false);
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("google") === "erreur") {
+    const m = messagesDepuisRequete(window.location.search);
+    if (m.erreur || m.info) {
       setMode("connexion");
-      setErr("La connexion Google n'a pas abouti. Réessayez, ou utilisez votre mot de passe.");
+      setErr(m.erreur || m.info);
     }
   }, []);
 
@@ -54,22 +56,13 @@ export default function PageDeveloppeurs() {
         router.push("/developpeurs/console");
         return;
       }
-      try {
-        const r = await pont.connexion(email, motDePasse);
-        poserJeton(r.token);
-        router.push("/developpeurs/console");
-      } catch (e1: any) {
-        // Ces identifiants sont peut-être ceux d'un établissement : on essaie
-        // l'autre espace avant de renvoyer « identifiants invalides ». Le
-        // symétrique existe sur /login pour les comptes de pont.
-        try {
-          const r = await api.login(email, motDePasse);
-          setToken(r.token);
-          router.push("/dashboard");
-        } catch {
-          throw e1;
-        }
-      }
+      // Ces identifiants sont peut-être ceux d'un établissement : on essaie
+      // l'autre espace avant de renvoyer « identifiants invalides ». Le
+      // symétrique existe sur /login pour les comptes de pont.
+      const s = await seConnecter(email, motDePasse, { etablissement: api.login, pont: pont.connexion }, "pont");
+      if (s.espace === "pont") poserJeton(s.token);
+      else setToken(s.token);
+      router.push(destination(s.espace));
     } catch (e: any) {
       setErr(e.message || "Impossible de continuer.");
     } finally {

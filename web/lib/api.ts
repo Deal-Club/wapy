@@ -63,7 +63,19 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     }),
-  me: () => req("/api/me"),
+  // Renouvellement glissant : l'API joint un jeton neuf quand celui-ci a plus
+  // d'un jour. On le range aussitôt ; qui revient chaque jour n'expire jamais.
+  me: async () => {
+    const r = await req("/api/me");
+    if (r?.token_renouvele) setToken(r.token_renouvele);
+    return r;
+  },
+  renvoyerVerification: () => req("/auth/verification/renvoyer", { method: "POST" }),
+  revoquerSessions: async () => {
+    const r = await req("/api/sessions/revoquer", { method: "POST" });
+    if (r?.token) setToken(r.token);
+    return r;
+  },
   motDePasseOublie: (email: string) =>
     req("/auth/mot-de-passe-oublie", {
       method: "POST",
@@ -76,12 +88,17 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token, mot_de_passe }),
     }),
-  changePassword: (new_password: string) =>
-    req("/api/change-password", {
+  // Les autres sessions tombent avec l'ancien mot de passe ; celle-ci
+  // continue avec le jeton neuf que l'API renvoie.
+  changePassword: async (new_password: string) => {
+    const r = await req("/api/change-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ new_password }),
-    }),
+    });
+    if (r?.token) setToken(r.token);
+    return r;
+  },
   getTeam: () => req("/api/team"),
   inviteMember: (email: string, phone: string, dialcode: string) =>
     req("/api/team/invite", {

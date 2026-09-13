@@ -58,7 +58,7 @@ def _widget_rate_ok(key: str) -> bool:
     return True
 
 from saas.db import SessionLocal, init_db
-from saas import auth, config_repo, costs, models, phone, pont, sectors, usage, wa
+from saas import auth, config_repo, costs, debit, models, phone, pont, sectors, usage, wa
 from saas.bot import process_incoming
 from saas.debounce import Regroupeur, fusionner
 from saas.store_db import DbStore
@@ -194,6 +194,9 @@ def parse_workbook(data: bytes) -> dict:
 def create_app(session_factory=None, channel_factory=None, brain=None, wa_module=None, ai_generate=None, ai_learn=None, vision_analyze=None, transcribe=None, init=False):
     app = FastAPI(title="Wapy Platform")
     sf = session_factory or SessionLocal
+    # Exposée pour les tests, qui préparent l'état d'un compte (adresse
+    # vérifiée, par exemple) sans rejouer tout le parcours e-mail.
+    app.state.session_factory = sf
     wam = wa_module or wa
     # Tampon des messages en rafale, propre à cette application (un seul worker
     # uvicorn : l'état en mémoire suffit et reste cohérent).
@@ -230,6 +233,32 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         finally:
             s.close()
 
+    # --- Limitation de débit des routes d'authentification ---
+    #
+    # Une seule instance par application. Les bornes sont larges pour une
+    # personne et étroites pour une boucle : dix mots de passe en dix minutes
+    # sur une même adresse, c'est quelqu'un qui cherche ; trois demandes de
+    # réinitialisation par heure, c'est déjà beaucoup pour une boîte mail.
+    limiteur = debit.Limiteur()
+
+    def _borner(request: Request, nom: str, ip: tuple[int, int] | None = None,
+                cle: str = "", par_cle: tuple[int, int] | None = None) -> None:
+        attentes = []
+        if ip:
+            attentes.append(limiteur.verifier(f"{nom}:ip:{debit.ip_client(request)}", *ip))
+        if cle and par_cle:
+            attentes.append(limiteur.verifier(f"{nom}:cle:{cle.strip().lower()}", *par_cle))
+        attente = max(attentes, default=0.0)
+        if attente > 0:
+            secondes = int(attente) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"Trop de tentatives. Réessayez dans {secondes} s.",
+                headers={"Retry-After": str(secondes)},
+            )
+
+    DIX_MIN, UNE_HEURE = 600, 3600
+
     def _decode(authorization):
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="token manquant")
@@ -244,10 +273,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             raise HTTPException(status_code=401, detail="tenant introuvable")
         return tenant
 
+    def claims(authorization: str = Header(None)) -> dict:
+        return _decode(authorization)
+
     def current_user(authorization: str = Header(None), s=Depends(db)):
-        user = s.get(models.User, _decode(authorization).get("uid"))
+        d = _decode(authorization)
+        user = s.get(models.User, d.get("uid"))
         if not user:
             raise HTTPException(status_code=401, detail="utilisateur introuvable")
+        if not auth.session_valide(d, user):
+            raise HTTPException(status_code=401, detail="session révoquée")
         return user
 
     def require_owner(user=Depends(current_user)):
@@ -289,16 +324,85 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         s.commit()
         return user, tenant
 
+    # --- Vérification de l'adresse ---
+    #
+    # Sans elle, n'importe qui ouvre un compte au nom d'autrui. Le compte existe
+    # dès l'inscription (on peut préparer sa fiche), mais rien de ce qui engage
+    # un numéro WhatsApp ou une clé d'API n'est possible avant le clic.
+
+    def _envoyer_verification(espace: str, compte) -> bool:
+        from saas import notify
+        token = auth.sign_verification(espace, compte.id, compte.email)
+        url = f"{PUBLIC_URL}/auth/verifier?token={token}"
+        quoi = "générer votre clé d'API" if espace == "pont" else "connecter votre numéro WhatsApp"
+        lignes = [
+            f"Confirmez que cette adresse est bien la vôtre pour {quoi}.",
+            "Le lien est valable trois jours.",
+            "Si vous n'avez pas ouvert de compte Wapy, ignorez cet e-mail.",
+        ]
+        ok = notify.send_email(
+            compte.email,
+            "Wapy — confirmez votre adresse",
+            "Confirmez votre adresse\n\n" + "\n".join(lignes) + f"\n\n{url}\n",
+            notify.render_email("Confirmez votre adresse", "Bienvenue sur Wapy.", lignes, "Confirmer mon adresse", url),
+        )
+        if not ok:
+            logger.error("E-mail de vérification non envoyé (%s, %s)", espace, auth.masquer_email(compte.email))
+        return ok
+
+    def _exiger_verification(compte) -> None:
+        if not auth.est_verifie(compte):
+            raise HTTPException(status_code=403, detail="email-non-verifie")
+
+    @app.get("/auth/verifier")
+    def verifier_adresse(token: str = "", s=Depends(db)):
+        trouve = auth.compte_pour_verification(s, token)
+        if not trouve:
+            return RedirectResponse(f"{PUBLIC_URL}/login?verifie=erreur", status_code=302)
+        espace, compte = trouve
+        if not compte.email_verifie_le:
+            compte.email_verifie_le = datetime.utcnow()
+            s.commit()
+        page = "/developpeurs/console" if espace == "pont" else "/dashboard"
+        return RedirectResponse(f"{PUBLIC_URL}{page}?verifie=1", status_code=302)
+
+    @app.post("/auth/verification/renvoyer")
+    def renvoyer_verification(request: Request, authorization: str = Header(None), s=Depends(db)):
+        """Accepte la session de l'un ou l'autre espace : le bandeau qui appelle
+        cette route ne sait pas dans lequel il est affiché."""
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="token manquant")
+        brut = authorization[7:].strip()
+        compte = pont.app_pour_token(s, brut)
+        espace = "pont"
+        if not compte:
+            try:
+                d = auth.decode_token(brut)
+            except Exception:
+                raise HTTPException(status_code=401, detail="token invalide")
+            compte = s.get(models.User, d.get("uid"))
+            espace = "etablissement"
+            if not compte or not auth.session_valide(d, compte):
+                raise HTTPException(status_code=401, detail="session révoquée")
+        if auth.est_verifie(compte):
+            return {"status": "deja-verifie"}
+        _borner(request, "verif", cle=f"{espace}:{compte.id}", par_cle=(3, UNE_HEURE))
+        _envoyer_verification(espace, compte)
+        return {"status": "envoye"}
+
     @app.post("/auth/signup")
-    def signup(body: SignupIn, s=Depends(db)):
+    def signup(request: Request, body: SignupIn, s=Depends(db)):
+        _borner(request, "signup", ip=(10, UNE_HEURE))
         try:
             user, tenant = _ouvrir_etablissement(s, body.email, body.password, body.resto_nom)
         except auth.SignupError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        return {"token": auth.create_token(user.id, tenant.id), "tenant": {"id": tenant.id, "name": tenant.name}}
+        _envoyer_verification("etablissement", user)
+        return {"token": auth.token_pour(user), "tenant": {"id": tenant.id, "name": tenant.name}}
 
     @app.post("/auth/login")
-    def login(body: LoginIn, s=Depends(db)):
+    def login(request: Request, body: LoginIn, s=Depends(db)):
+        _borner(request, "login", ip=(30, DIX_MIN), cle=body.email, par_cle=(10, DIX_MIN))
         user = auth.authenticate(s, body.email, body.password)
         if not user:
             # Le journal dit pourquoi, sans livrer l'adresse ni le mot de passe.
@@ -314,7 +418,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 raison = "compte inconnu"
             logger.warning("Connexion refusée pour %s : %s", auth.masquer_email(body.email), raison)
             raise HTTPException(status_code=401, detail="identifiants invalides")
-        return {"token": auth.create_token(user.id, user.tenant_id)}
+        return {"token": auth.token_pour(user)}
 
     # --- Mot de passe oublié ---
     #
@@ -323,8 +427,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     # pont, et n'a pas à le savoir. Chaque compte trouvé reçoit son propre lien.
 
     @app.post("/auth/mot-de-passe-oublie")
-    def mot_de_passe_oublie(body: MotDePasseOublieIn, s=Depends(db)):
+    def mot_de_passe_oublie(request: Request, body: MotDePasseOublieIn, s=Depends(db)):
         from saas import notify
+        _borner(request, "oubli", ip=(10, UNE_HEURE), cle=body.email, par_cle=(3, UNE_HEURE))
         for espace, compte in auth.comptes_par_email(s, body.email):
             token = auth.sign_reset(espace, compte.id, compte.password_hash)
             url = f"{PUBLIC_URL}/reinitialiser?token={token}"
@@ -347,7 +452,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {"status": "ok"}
 
     @app.post("/auth/reinitialiser")
-    def reinitialiser(body: ReinitialiserIn, s=Depends(db)):
+    def reinitialiser(request: Request, body: ReinitialiserIn, s=Depends(db)):
+        _borner(request, "reinit", ip=(20, UNE_HEURE))
         if len(body.mot_de_passe or "") < 8:
             raise HTTPException(status_code=400, detail="Mot de passe de 8 caractères au minimum.")
         trouve = auth.compte_pour_reset(s, body.token)
@@ -355,11 +461,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             raise HTTPException(status_code=400, detail="Ce lien n'est plus valable. Demandez-en un nouveau.")
         espace, compte = trouve
         compte.password_hash = auth.hash_password(body.mot_de_passe)
+        # Qui réinitialise son mot de passe veut que les sessions ouvertes
+        # ailleurs, peut-être par quelqu'un d'autre, tombent avec l'ancien.
+        auth.revoquer_sessions(compte)
+        # Le lien a été reçu à cette adresse : elle est vérifiée de fait.
+        compte.email_verifie_le = compte.email_verifie_le or datetime.utcnow()
         if espace == "etablissement":
             compte.must_change_password = False
-            token = auth.create_token(compte.id, compte.tenant_id)
+            token = auth.token_pour(compte)
         else:
-            token = pont.creer_token(compte.id)
+            token = pont.token_pour(compte)
         s.commit()
         return {"token": token, "espace": espace}
 
@@ -411,12 +522,22 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             comptes = dict(auth.comptes_par_email(s, email))
             if espace == "pont":
                 compte = comptes.get("pont") or pont.inscrire(s, nom, email, auth.gen_password(24))
-                token = pont.creer_token(compte.id)
             else:
-                user = comptes.get("etablissement")
-                if not user:
-                    user, _ = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
-                token = auth.create_token(user.id, user.tenant_id)
+                compte = comptes.get("etablissement")
+                if not compte:
+                    compte, _ = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
+            if not auth.est_verifie(compte):
+                # Google atteste l'adresse. Si le compte existait sans avoir été
+                # vérifié, il a pu être ouvert par un tiers au nom de cette
+                # personne : le mot de passe posé alors et les sessions ouvertes
+                # avec ne valent plus rien. Le compte est à qui détient l'adresse.
+                compte.password_hash = auth.hash_password(auth.gen_password(24))
+                auth.revoquer_sessions(compte)
+                compte.email_verifie_le = datetime.utcnow()
+                if espace == "etablissement":
+                    compte.must_change_password = False
+            s.commit()
+            token = pont.token_pour(compte) if espace == "pont" else auth.token_pour(compte)
             rep = RedirectResponse(f"{PUBLIC_URL}/connexion-google#token={token}&espace={espace}", status_code=302)
         except Exception:
             logger.exception("Échec de la connexion Google")
@@ -426,22 +547,38 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return rep
 
     @app.get("/api/me")
-    def me(user=Depends(current_user), s=Depends(db)):
+    def me(user=Depends(current_user), d=Depends(claims), s=Depends(db)):
         tenant = s.get(models.Tenant, user.tenant_id)
-        return {
+        out = {
             "email": user.email,
             "role": user.role,
             "is_admin": auth.is_admin(user.email),
             "must_change_password": bool(user.must_change_password),
+            "email_verifie": auth.est_verifie(user),
             "tenant": {"id": tenant.id, "name": tenant.name} if tenant else None,
         }
+        # Renouvellement glissant : un jeton d'un jour ou plus est remplacé, le
+        # navigateur range le nouveau. Qui revient régulièrement reste connecté.
+        if auth.a_renouveler(d):
+            out["token_renouvele"] = auth.token_pour(user)
+        return out
 
     @app.post("/api/change-password")
     def change_password(body: ChangePasswordIn, user=Depends(current_user), s=Depends(db)):
         if len(body.new_password or "") < 6:
             raise HTTPException(status_code=400, detail="Mot de passe trop court (6 caractères minimum)")
+        auth.revoquer_sessions(user)
         auth.set_password(s, user, body.new_password)
-        return {"status": "changed"}
+        # Les autres sessions tombent avec l'ancien mot de passe ; celle-ci
+        # continue avec un jeton neuf.
+        return {"status": "changed", "token": auth.token_pour(user)}
+
+    @app.post("/api/sessions/revoquer")
+    def revoquer_sessions(user=Depends(current_user), s=Depends(db)):
+        """Déconnexion de partout : tout jeton émis jusqu'ici est refusé."""
+        auth.revoquer_sessions(user)
+        s.commit()
+        return {"token": auth.token_pour(user)}
 
     # --- Équipe (owner invite des agents) ---
     @app.get("/api/team")
@@ -1472,7 +1609,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
 
     # --- WhatsApp ---
     @app.post("/api/wa/connect")
-    def wa_connect(tenant=Depends(owner_tenant), s=Depends(db)):
+    def wa_connect(tenant=Depends(owner_tenant), user=Depends(current_user), s=Depends(db)):
+        _exiger_verification(user)
         wam.start_session(tenant, WEBHOOK_URL)
         sname = wam.session_name(tenant.id)
         row = s.query(models.WaSession).filter_by(tenant_id=tenant.id).first()
@@ -1543,6 +1681,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {
             "nom": compte.nom,
             "email": compte.email,
+            "email_verifie": auth.est_verifie(compte),
             "statut": compte.statut,
             "peut_emettre": peut,
             "blocage": motif,
@@ -1554,24 +1693,38 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         }
 
     @app.post("/pont/auth/inscription")
-    def pont_inscription(body: dict = Body(...), s=Depends(db)):
+    def pont_inscription(request: Request, body: dict = Body(...), s=Depends(db)):
+        _borner(request, "signup", ip=(10, UNE_HEURE))
         try:
             compte = pont.inscrire(s, body.get("nom") or "", body.get("email") or "",
                                    body.get("mot_de_passe") or "")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        return {"token": pont.creer_token(compte.id), "compte": _etat_compte(s, compte)}
+        _envoyer_verification("pont", compte)
+        return {"token": pont.token_pour(compte), "compte": _etat_compte(s, compte)}
 
     @app.post("/pont/auth/connexion")
-    def pont_connexion(body: dict = Body(...), s=Depends(db)):
-        compte = pont.authentifier(s, body.get("email") or "", body.get("mot_de_passe") or "")
+    def pont_connexion(request: Request, body: dict = Body(...), s=Depends(db)):
+        email = body.get("email") or ""
+        _borner(request, "login", ip=(30, DIX_MIN), cle=email, par_cle=(10, DIX_MIN))
+        compte = pont.authentifier(s, email, body.get("mot_de_passe") or "")
         if not compte:
+            logger.warning("Connexion pont refusée pour %s", auth.masquer_email(email))
             raise HTTPException(status_code=401, detail="Identifiants invalides.")
-        return {"token": pont.creer_token(compte.id), "compte": _etat_compte(s, compte)}
+        return {"token": pont.token_pour(compte), "compte": _etat_compte(s, compte)}
 
     @app.get("/pont/v1/compte")
-    def pont_mon_compte(compte=Depends(pont_compte), s=Depends(db)):
-        return _etat_compte(s, compte)
+    def pont_mon_compte(compte=Depends(pont_compte), authorization: str = Header(None), s=Depends(db)):
+        out = _etat_compte(s, compte)
+        if auth.a_renouveler(pont.charge_token((authorization or "")[7:].strip())):
+            out["token_renouvele"] = pont.token_pour(compte)
+        return out
+
+    @app.post("/pont/v1/sessions/revoquer")
+    def pont_revoquer_sessions(compte=Depends(pont_compte), s=Depends(db)):
+        auth.revoquer_sessions(compte)
+        s.commit()
+        return {"token": pont.token_pour(compte)}
 
     @app.post("/pont/v1/conditions")
     def pont_accepter_conditions(compte=Depends(pont_compte), s=Depends(db)):
@@ -1585,6 +1738,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         La clé n'est montrée qu'ici et jamais relue : nous n'en gardons que
         l'empreinte. Perdue, elle se remplace ; elle ne se retrouve pas.
         """
+        _exiger_verification(compte)
         if not pont.conditions_acceptees(compte):
             raise HTTPException(status_code=403, detail="conditions-non-acceptees")
         cle, prefixe, empreinte_cle = pont.generer_cle()

@@ -123,26 +123,43 @@ def authentifier(session, email: str, mot_de_passe: str):
     return app
 
 
-def creer_token(app_id: int) -> str:
+def creer_token(app_id: int, sv: int = 1, now: int | None = None) -> str:
     import time
 
     import jwt as _jwt
     from saas import auth
 
-    charge = {"pid": app_id, "iat": int(time.time()), "exp": int(time.time()) + 7 * 24 * 3600}
+    now = now or int(time.time())
+    charge = {"pid": app_id, "sv": sv, "iat": now, "exp": now + auth.TOKEN_TTL}
     return _jwt.encode(charge, auth.JWT_SECRET, algorithm=auth.JWT_ALGO)
 
 
-def app_pour_token(session, token: str):
+def token_pour(app, now: int | None = None) -> str:
+    return creer_token(app.id, sv=app.session_version or 1, now=now)
+
+
+def charge_token(token: str) -> dict:
+    """Revendications d'un jeton de pont, ou {} s'il est invalide."""
     import jwt as _jwt
     from saas import auth
 
     try:
         charge = _jwt.decode(token, auth.JWT_SECRET, algorithms=[auth.JWT_ALGO])
     except Exception:
+        return {}
+    return charge if charge.get("pid") else {}
+
+
+def app_pour_token(session, token: str):
+    from saas import auth
+
+    charge = charge_token(token)
+    if not charge:
         return None
-    pid = charge.get("pid")
-    return session.get(models.PontApp, pid) if pid else None
+    app = session.get(models.PontApp, charge["pid"])
+    if not app or not auth.session_valide(charge, app):
+        return None
+    return app
 
 
 def conditions_acceptees(app) -> bool:
@@ -159,7 +176,9 @@ def accepter_conditions(session, app):
 
 
 def peut_emettre(app) -> tuple[bool, str]:
-    """Trois verrous, dans l'ordre ou le developpeur peut les lever."""
+    """Quatre verrous, dans l'ordre ou le developpeur peut les lever."""
+    if not app.email_verifie_le:
+        return False, "email-non-verifie"
     if not conditions_acceptees(app):
         return False, "conditions-non-acceptees"
     if app.statut == "suspendu":

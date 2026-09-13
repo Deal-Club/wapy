@@ -119,8 +119,15 @@ class _FakeWa:
         self.started.append(("logout", tenant.id))
 
 
-def _token(client):
+def _token(client, verifie=True):
     r = client.post("/auth/signup", json={"email": "a@b.com", "password": "secret123", "resto_nom": "Chez Test"})
+    if verifie:
+        # Adresse tenue pour vérifiée : le parcours e-mail a ses propres tests.
+        from datetime import datetime
+        s = client.app.state.session_factory()
+        s.query(models.User).filter_by(email="a@b.com").one().email_verifie_le = datetime.utcnow()
+        s.commit()
+        s.close()
     return r.json()["token"]
 
 
@@ -302,7 +309,9 @@ def test_me_team_invite_password_change_and_gating():
     ame = c.get("/api/me", headers=_auth(atok)).json()
     assert ame["role"] == "agent" and ame["must_change_password"] is True
     # 1re connexion : changement de mot de passe obligatoire
-    assert c.post("/api/change-password", json={"new_password": "nouveaupass"}, headers=_auth(atok)).status_code == 200
+    r = c.post("/api/change-password", json={"new_password": "nouveaupass"}, headers=_auth(atok))
+    assert r.status_code == 200
+    atok = r.json()["token"]  # les autres sessions tombent avec l'ancien mot de passe
     assert c.get("/api/me", headers=_auth(atok)).json()["must_change_password"] is False
     # agent : lit les conversations, PAS configurer ni inviter
     assert c.get("/api/conversations", headers=_auth(atok)).status_code == 200
