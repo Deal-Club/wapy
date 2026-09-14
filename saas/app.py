@@ -1756,6 +1756,14 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         status = wam.get_status(tenant)
         row = s.query(models.WaSession).filter_by(tenant_id=tenant.id).first()
         if row:
+            # Uniquement sur transition : ce point est sondé en boucle par le
+            # tableau de bord, et interroger WAHA à chaque passage serait du
+            # bruit inutile.
+            if status == "WORKING" and row.status != "WORKING":
+                try:
+                    wam.definir_nom_profil(tenant)
+                except Exception:
+                    logger.exception("Nom WhatsApp non appliqué (tenant #%s)", tenant.id)
             row.status = status
             s.commit()
         return {"status": status}
@@ -2162,6 +2170,13 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 row.status = new
                 if new == "WORKING":
                     row.last_seen = datetime.utcnow()
+                    # Sans ceci, le destinataire qui n'a pas enregistré le
+                    # numéro voit le nom du téléphone qui a scanné le QR code,
+                    # pas celui de l'établissement.
+                    try:
+                        wam.definir_nom_profil(tenant)
+                    except Exception:
+                        logger.exception("Nom WhatsApp non appliqué (tenant #%s)", tenant.id)
                 s.commit()
             return {"status": "session-status"}
         if (getattr(tenant, "status", "active") or "active") != "active":

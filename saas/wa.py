@@ -246,3 +246,54 @@ def logout(tenant) -> None:
             )
         except Exception:
             pass
+
+
+# --- Nom affiché au destinataire ------------------------------------------
+#
+# WhatsApp n'affiche jamais le nom du tenant de lui-même. Le destinataire qui
+# n'a pas enregistré le numéro voit le nom du téléphone qui a scanné le QR
+# code : « Yop » au lieu de « Unico », « Fraternel » au lieu de
+# « FRATERNEL PLOMBERIE BTP ». Il faut donc le pousser explicitement.
+#
+# Limite à connaître : ceci fixe le *pushName*, qui suffit pour les
+# notifications et les groupes. Pour qu'un inconnu voie le nom en tête de
+# conversation, le compte lié doit être un compte **WhatsApp Business** ; un
+# compte personnel continuera d'afficher le numéro. Cf. docs/nom-affiche.md.
+
+NOM_PROFIL_MAX = 25  # limite imposée par WhatsApp
+
+
+def nom_profil(sname: str) -> str:
+    """Nom actuellement affiché par le compte WhatsApp de la session."""
+    r = requests.get(f"{WAHA_BASE_URL}/api/{sname}/profile",
+                     headers=_headers(), timeout=15)
+    r.raise_for_status()
+    return ((r.json() or {}).get("name") or "").strip()
+
+
+def definir_nom_profil(tenant) -> str:
+    """Aligne le nom WhatsApp de la session sur celui de l'établissement.
+
+    Renvoie un état plutôt que de lever : appelée depuis le webhook et depuis
+    la page de connexion, elle ne doit jamais faire échouer l'appelant pour un
+    nom d'affichage.
+    """
+    voulu = (getattr(tenant, "name", "") or "").strip()[:NOM_PROFIL_MAX]
+    if not voulu:
+        return "sans-nom"
+    sname = session_name(tenant.id)
+    # Comparer avant d'écrire : la transition vers WORKING se rejoue à chaque
+    # reconnexion, et WhatsApp n'aime pas les écritures de profil répétées.
+    try:
+        if nom_profil(sname) == voulu:
+            return "deja-a-jour"
+    except Exception:
+        pass
+    try:
+        r = requests.put(
+            f"{WAHA_BASE_URL}/api/{sname}/profile/name",
+            json={"name": voulu}, headers=_headers(), timeout=15,
+        )
+        return "defini" if r.ok else f"echec-{r.status_code}"
+    except Exception:
+        return "echec"
