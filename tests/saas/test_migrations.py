@@ -58,7 +58,11 @@ def test_base_ancienne_recoit_les_colonnes_et_les_comptes_sont_tenus_verifies(tm
     eng.dispose()
     assert u[0] is not None and u[1] == 1
     assert p[0] is not None and p[1] == 1
-    assert version == "0002"
+    # La tête change à chaque révision : on vérifie qu'elle est atteinte, pas son numéro.
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    tete = ScriptDirectory.from_config(Config(str(__import__("pathlib").Path(db.RACINE) / "alembic.ini"))).get_current_head()
+    assert version == tete
 
 
 def test_migrer_deux_fois_est_sans_effet(tmp_path):

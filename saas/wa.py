@@ -64,13 +64,39 @@ def demarrer_session_pont(sname: str, webhook_url: str) -> None:
             "name": sname,
             "start": True,
             "config": {
-                "webhooks": [{"url": webhook_url, "events": ["message", "session.status"]}],
+                "webhooks": [{"url": webhook_url, "events": EVENEMENTS_PONT}],
                 "client": {"deviceName": "Wapy Pont", "browserName": "Wapy"},
             },
         },
         headers=_entetes_pont(),
         timeout=30,
     )
+
+
+# `message.ack` : accusés de remise (serveur, appareil, lu). Sans eux, un envoi
+# accepté par WhatsApp reste « accepté » à jamais, livré ou non.
+EVENEMENTS_PONT = ["message", "session.status", "message.ack"]
+
+
+def mettre_a_jour_webhooks_pont(sname: str, webhook_url: str) -> bool:
+    """Aligne la configuration d'une session existante sur `EVENEMENTS_PONT`.
+
+    Les sessions créées avant l'ajout de `message.ack` ne le recevaient pas.
+    Au mieux : une session que WAHA refuse de reconfigurer garde son ancienne
+    liste jusqu'à sa prochaine connexion, qui la recrée complète.
+    """
+    try:
+        r = requests.put(
+            f"{WAHA_PONT_BASE_URL}/api/sessions/{sname}",
+            json={"config": {
+                "webhooks": [{"url": webhook_url, "events": EVENEMENTS_PONT}],
+                "client": {"deviceName": "Wapy Pont", "browserName": "Wapy"},
+            }},
+            headers=_entetes_pont(), timeout=30,
+        )
+        return r.status_code < 300
+    except Exception:
+        return False
 
 
 def supprimer_session_pont(sname: str) -> None:

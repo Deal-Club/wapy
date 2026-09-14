@@ -47,6 +47,7 @@ const ERREURS: [string, string, string][] = [
   ["400", "Requête invalide", "Champ manquant, numéro illisible, message vide ou trop long, en-tête Idempotency-Key absent."],
   ["401", "Clé refusée", "Clé absente, inconnue, ou remplacée par une plus récente."],
   ["403", "Envoi interdit", "conditions-non-acceptees, compte-non-valide, compte-suspendu, aucune-cle, destinataire-desabonne."],
+  ["404", "Destinataire inexistant", "destinataire-inexistant : ce numéro n'a pas de compte WhatsApp. Rien n'est envoyé ni compté."],
   ["429", "Limite atteinte", "trop-rapide, plafond-horaire, plafond-journalier, plafond-otp-destinataire. L'en-tête Retry-After indique le délai."],
   ["502", "WhatsApp injoignable", "Votre numéro n'a pas pu émettre : session déconnectée ou WhatsApp indisponible."],
 ];
@@ -147,7 +148,22 @@ export default function DocumentationPont() {
     "texte": "Paiement reçu : 50 000 FCFA pour le 2e trimestre. Merci.",
     "consentement": "inscription-2026-114"
   }'`}</Bloc>
-          <Bloc titre="Réponse">{`{ "id": 1042, "statut": "envoye", "rejeu": false }`}</Bloc>
+          <Bloc titre="Réponse">{`{
+  "id": 1042,
+  "message_id": "3EB0C8F2A1D4E5B6",
+  "statut": "envoye",
+  "remise": "acceptee",
+  "rejeu": false
+}`}</Bloc>
+          <p>
+            <strong>Numéro du destinataire.</strong> Avant tout envoi, nous demandons à WhatsApp si le
+            numéro a un compte, et sous quelle forme. Un numéro sans compte est refusé (
+            <code className="font-mono text-ink">404 destinataire-inexistant</code>), sans rien
+            consommer. Les écritures d&apos;un même numéro mènent au même compte et comptent pour un
+            seul destinataire : au Bénin, <code className="font-mono text-ink">+2290197101385</code>{" "}
+            (10 chiffres) et <code className="font-mono text-ink">+22997101385</code> (8 chiffres)
+            sont la même personne. Envoyez une seule forme, celle que vous avez.
+          </p>
 
           <p className="mt-6">
             <strong>Sous Windows PowerShell</strong>, la commande ci-dessus ne fonctionne pas :{" "}
@@ -236,6 +252,9 @@ Il expire dans 10 minutes. Ne le communiquez à personne.`}</Bloc>
   "peut_emettre": true,
   "blocage": "",
   "conditions_acceptees": true,
+  "whatsapp": "WORKING",
+  "numero_connecte": true,
+  "webhook": { "url": "https://monapp.bj/wapy" },
   "limites": {
     "intervalle_min_s": 3,
     "envois_par_heure": 60,
@@ -245,6 +264,63 @@ Il expire dans 10 minutes. Ne le communiquez à personne.`}</Bloc>
   },
   "consommation": { "derniere_heure": 12, "dernier_jour": 87 }
 }`}</Bloc>
+          <p>
+            <code className="font-mono text-ink">numero_connecte</code> reflète l&apos;état réel de la
+            session WhatsApp (<code className="font-mono text-ink">whatsapp</code> :{" "}
+            <code className="font-mono text-ink">WORKING</code>,{" "}
+            <code className="font-mono text-ink">SCAN_QR_CODE</code>,{" "}
+            <code className="font-mono text-ink">STOPPED</code>, <code className="font-mono text-ink">FAILED</code>…).
+            Tant qu&apos;il est faux, tout envoi répond 502.
+          </p>
+        </Section>
+
+        <Section id="remise" titre="Suivre la remise d'un message">
+          <p>
+            Un 200 signifie que WhatsApp a <em>accepté</em> le message, pas qu&apos;il est arrivé. Le
+            champ <code className="font-mono text-ink">remise</code> progresse ensuite avec les accusés
+            de WhatsApp : <code className="font-mono text-ink">acceptee</code> →{" "}
+            <code className="font-mono text-ink">serveur</code> →{" "}
+            <code className="font-mono text-ink">appareil</code> →{" "}
+            <code className="font-mono text-ink">lu</code>, ou{" "}
+            <code className="font-mono text-ink">echec</code>. Deux façons de le lire.
+          </p>
+          <p>
+            <strong>Interroger.</strong>{" "}
+            <code className="font-mono text-ink">GET /pont/v1/messages/{"{id}"}</code> avec l&apos;
+            <code className="font-mono text-ink">id</code> renvoyé à l&apos;envoi.
+          </p>
+          <Bloc titre="Réponse">{`{
+  "id": 1042,
+  "message_id": "3EB0C8F2A1D4E5B6",
+  "genre": "texte",
+  "statut": "envoye",
+  "motif": "",
+  "remise": "appareil",
+  "remise_le": "2026-09-14T10:32:07",
+  "cree_le": "2026-09-14T10:31:58"
+}`}</Bloc>
+          <p>
+            <strong>Être prévenu.</strong>{" "}
+            <code className="font-mono text-ink">POST /pont/v1/webhook</code> avec{" "}
+            <code className="font-mono text-ink">{`{ "url": "https://…" }`}</code> (HTTPS obligatoire).
+            La réponse contient un <code className="font-mono text-ink">secret</code>, montré une seule
+            fois. À chaque changement d&apos;état nous appelons votre URL en POST avec le même corps que
+            ci-dessus plus <code className="font-mono text-ink">{`"evenement": "remise"`}</code>, et
+            l&apos;en-tête <code className="font-mono text-ink">X-Wapy-Signature: sha256=…</code> : le
+            HMAC-SHA256 du corps brut avec votre secret. Vérifiez-le avant de croire l&apos;appel.{" "}
+            <code className="font-mono text-ink">DELETE /pont/v1/webhook</code> retire l&apos;adresse.
+          </p>
+          <Bloc titre="Vérifier la signature (Node)">{`import crypto from "node:crypto";
+
+function signatureValide(corpsBrut, entete, secret) {
+  const attendu = "sha256=" + crypto.createHmac("sha256", secret).update(corpsBrut).digest("hex");
+  return crypto.timingSafeEqual(Buffer.from(attendu), Buffer.from(entete || ""));
+}`}</Bloc>
+          <p>
+            Aucun appel ne porte de destinataire ni de contenu : uniquement nos identifiants, l&apos;état
+            et l&apos;heure. Un webhook qui ne répond pas n&apos;est pas réessayé ; l&apos;interrogation
+            reste possible à tout moment.
+          </p>
         </Section>
 
         <Section id="erreurs" titre="Codes d'erreur">

@@ -262,6 +262,11 @@ class PontApp(Base):
     # Memes roles que sur `User` : adresse verifiee, sessions revocables.
     email_verifie_le = Column(DateTime)
     session_version = Column(Integer, default=1, server_default="1", nullable=False)
+    # Ou prevenir le developpeur d'un changement d'etat de remise, et le secret
+    # qui signe ces appels (HMAC). Le secret est stocke tel quel : il sert a
+    # signer, pas a authentifier — il ne donne acces a rien chez nous.
+    webhook_url = Column(String(500))
+    webhook_secret = Column(String(128))
     # Conditions d'utilisation : tant qu'elles ne sont pas acceptees, aucun envoi.
     # Horodatage et non booleen : en cas de litige, la question est « quand », pas
     # « si ». La version acceptee est figee pour que reediter le texte n'efface
@@ -311,6 +316,12 @@ class PontEnvoi(Base):
     taille = Column(Integer, default=0)
     statut = Column(String(20), nullable=False)  # envoye | refuse | echec
     motif = Column(String(60), default="")
+    # Identifiant WhatsApp du message (pas un secret : il ne dit ni a qui ni
+    # quoi), pour rapprocher les accuses de remise pousses par WAHA.
+    message_id = Column(String(120), index=True)
+    # acceptee (par WhatsApp) | en_attente | serveur | appareil | lu | echec
+    remise = Column(String(20), nullable=False, default="acceptee", server_default="acceptee")
+    remise_le = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow)
     __table_args__ = (
         UniqueConstraint("app_id", "idempotence_hmac", name="uq_pont_idem"),

@@ -294,6 +294,127 @@ def verifier(session, app, emp: str, genre: str) -> tuple[bool, str, int]:
     return True, "", 0
 
 
+# --- Remise ------------------------------------------------------------------
+#
+# WhatsApp accuse la remise en plusieurs paliers. On ne garde que le plus haut
+# atteint : un accuse plus faible arrive en retard ne fait pas reculer l'etat.
+
+REMISES = ("acceptee", "en_attente", "serveur", "appareil", "lu", "echec")
+_RANG = {r: i for i, r in enumerate(REMISES)}
+_ACK_NOMS = {"ERROR": "echec", "PENDING": "en_attente", "SERVER": "serveur",
+             "DEVICE": "appareil", "READ": "lu", "PLAYED": "lu"}
+_ACK_CODES = {-1: "echec", 0: "en_attente", 1: "serveur", 2: "appareil", 3: "lu", 4: "lu"}
+
+
+def remise_depuis_ack(charge: dict) -> str:
+    nom = str(charge.get("ackName") or "").upper()
+    if nom in _ACK_NOMS:
+        return _ACK_NOMS[nom]
+    try:
+        return _ACK_CODES.get(int(charge.get("ack")), "")
+    except (TypeError, ValueError):
+        return ""
+
+
+def appliquer_ack(session, app_id: int, message_id: str, remise: str):
+    """Met a jour la ligne d'envoi visee. Renvoie la ligne si l'etat a change."""
+    if not message_id or remise not in _RANG:
+        return None
+    ligne = (session.query(models.PontEnvoi)
+             .filter_by(app_id=app_id, message_id=message_id).first())
+    if not ligne:
+        return None
+    # `echec` l'emporte toujours ; sinon on ne fait qu'avancer.
+    if remise != "echec" and _RANG[remise] <= _RANG.get(ligne.remise or "acceptee", 0):
+        return None
+    ligne.remise = remise
+    ligne.remise_le = datetime.utcnow()
+    session.commit()
+    return ligne
+
+
+def etat_message(ligne) -> dict:
+    return {
+        "id": ligne.id,
+        "message_id": ligne.message_id or "",
+        "genre": ligne.genre,
+        "statut": ligne.statut,
+        "motif": ligne.motif or "",
+        "remise": ligne.remise or "acceptee",
+        "remise_le": ligne.remise_le.isoformat() if ligne.remise_le else "",
+        "cree_le": ligne.created_at.isoformat() if ligne.created_at else "",
+    }
+
+
+# --- Webhook du developpeur --------------------------------------------------
+
+def _adresses(hote: str) -> list[str]:
+    import socket
+    return sorted({r[4][0] for r in socket.getaddrinfo(hote, 443, proto=socket.IPPROTO_TCP)})
+
+
+def url_webhook_valide(url: str) -> tuple[bool, str]:
+    """HTTPS, hote public. Une URL vers une adresse privee ou locale ferait de
+    notre API un relais vers nos propres services (WAHA, base) : refusee."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    try:
+        u = urlparse((url or "").strip())
+    except Exception:
+        return False, "URL illisible."
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        return False, "URL HTTPS obligatoire, sans identifiants."
+    try:
+        # Une adresse IP litterale se juge telle quelle, sans passer par le DNS.
+        ipaddress.ip_address(u.hostname)
+        adresses = [u.hostname]
+    except ValueError:
+        try:
+            adresses = _adresses(u.hostname)
+        except Exception:
+            return False, "Hôte introuvable."
+    if not adresses:
+        return False, "Hôte introuvable."
+    for a in adresses:
+        ip = ipaddress.ip_address(a)
+        if not ip.is_global:
+            return False, "L'adresse doit être publique."
+    return True, ""
+
+
+def signer_webhook(secret: str, corps: str) -> str:
+    return "sha256=" + hmac.new((secret or "").encode(), corps.encode(), hashlib.sha256).hexdigest()
+
+
+def _poster_webhook(url: str, corps: str, signature: str) -> bool:
+    import requests
+    # Revalidee a chaque appel : le DNS de l'hote a pu changer depuis l'enregistrement.
+    ok, _ = url_webhook_valide(url)
+    if not ok:
+        return False
+    try:
+        r = requests.post(url, data=corps.encode(), timeout=10, allow_redirects=False,
+                          headers={"Content-Type": "application/json", "X-Wapy-Signature": signature,
+                                   "User-Agent": "Wapy-Pont/1.0"})
+        return r.status_code < 300
+    except Exception:
+        return False
+
+
+def notifier_remise(app, ligne) -> bool:
+    """Previent le developpeur d'un changement d'etat. Au mieux, jamais bloquant.
+
+    Le corps ne porte que des metadonnees (notre identifiant, l'etat, l'heure) :
+    ni destinataire, ni contenu — exactement ce qu'on garde nous-memes.
+    """
+    if not app.webhook_url or not app.webhook_secret:
+        return False
+    import json
+    corps = json.dumps({"evenement": "remise", **etat_message(ligne)}, ensure_ascii=False)
+    return _poster_webhook(app.webhook_url, corps, signer_webhook(app.webhook_secret, corps))
+
+
 # --- Journal ---------------------------------------------------------------
 
 def envoi_existant(session, app_id: int, idempotence: str):

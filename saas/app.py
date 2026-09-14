@@ -225,6 +225,20 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 telegram.installer_webhook(f"{PUBLIC_URL}/telegram/webhook")
             except Exception:
                 logger.exception("Telegram : installation du webhook impossible")
+            # Sessions de pont ouvertes avant `message.ack` : on leur demande
+            # les accusés de remise. Au mieux, en arrière-plan.
+            import threading
+
+            def _aligner_sessions_pont():
+                s = sf()
+                try:
+                    for a in s.query(models.PontApp).filter(models.PontApp.session_name != "").all():
+                        ok = wam.mettre_a_jour_webhooks_pont(a.session_name, WEBHOOK_URL)
+                        logger.info("Pont %s : webhooks WAHA %s", a.session_name, "alignés" if ok else "non modifiés")
+                finally:
+                    s.close()
+
+            threading.Thread(target=_aligner_sessions_pont, daemon=True).start()
 
         @app.on_event("startup")
         async def _start_health():
@@ -1895,7 +1909,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             # Rejeu d'un envoi RÉUSSI : on ne renvoie pas un second message. C'est
             # ce qui empêche qu'un délai réseau annonce deux fois un paiement au
             # même parent. Un échec ou un refus antérieur, lui, se retente.
-            return {"id": deja.id, "statut": deja.statut, "motif": deja.motif, "rejeu": True}
+            return {"id": deja.id, "message_id": deja.message_id or "", "statut": deja.statut,
+                    "motif": deja.motif, "remise": deja.remise or "acceptee", "rejeu": True}
 
         jid = phone.to_jid(destinataire)
         if not jid:
@@ -1907,6 +1922,23 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 detail=f"Message vide ou trop long (maximum {pont.MAX_TEXTE} caractères).",
             )
 
+        canal = wa.channel_pont(app_pont.session_name)
+        # Le numéro existe-t-il sur WhatsApp, et sous quelle forme ? WhatsApp
+        # accepte un envoi vers n'importe quel identifiant et ne livre jamais
+        # ceux qui ne correspondent à personne : sans cette question, un numéro
+        # mal formé recevait un 200 et consommait le quota. La forme canonique
+        # renvoyée sert aussi à l'empreinte, si bien que deux écritures d'un même
+        # numéro (Bénin : 8 ou 10 chiffres) comptent pour un seul destinataire.
+        existe, canonique = (None, "")
+        if hasattr(canal, "verifier_existence"):
+            existe, canonique = canal.verifier_existence(jid.split("@", 1)[0])
+        if existe is False:
+            pont.journaliser(s, app_pont.id, idempotence, pont.empreinte(jid), genre, len(texte),
+                             "refuse", "destinataire-inexistant")
+            raise HTTPException(status_code=404, detail="destinataire-inexistant")
+        if canonique:
+            jid = canonique
+
         emp = pont.empreinte(jid)
         autorise, motif, attente = pont.verifier(s, app_pont, emp, genre)
         if not autorise:
@@ -1916,7 +1948,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                                 headers={"Retry-After": str(attente)} if attente else None)
 
         try:
-            wa.channel_pont(app_pont.session_name).send_text(jid, texte)
+            message_id = canal.send_text(jid, texte)
         except Exception as e:
             # La cause est journalisée, jamais renvoyée : elle peut contenir des
             # détails d'infrastructure. Sans cette trace, un 502 est indiagnostiquable
@@ -1933,7 +1965,12 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             )
 
         ligne = pont.journaliser(s, app_pont.id, idempotence, emp, genre, len(texte), "envoye")
-        return {"id": getattr(ligne, "id", 0), "statut": "envoye", "rejeu": False}
+        if ligne is not None and message_id:
+            ligne.message_id = str(message_id)
+            ligne.remise = "acceptee"
+            s.commit()
+        return {"id": getattr(ligne, "id", 0), "message_id": str(message_id or ""),
+                "statut": "envoye", "remise": "acceptee", "rejeu": False}
 
     @app.post("/pont/v1/messages")
     def pont_message(
@@ -1982,12 +2019,53 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return _pont_envoyer(s, app_pont, body.get("destinataire") or "", texte, "otp",
                              (idempotency_key or "").strip())
 
+    ETATS_CONNECTE = ("WORKING",)
+
+    @app.get("/pont/v1/messages/{envoi_id}")
+    def pont_message_etat(envoi_id: int, app_pont=Depends(pont_app_lecture), s=Depends(db)):
+        """Le sort d'un message après acceptation : `remise` progresse avec les
+        accusés WhatsApp (serveur, appareil, lu) ou tombe à `echec`. Aucune
+        donnée de destinataire ni de contenu."""
+        ligne = s.query(models.PontEnvoi).filter_by(id=envoi_id, app_id=app_pont.id).first()
+        if not ligne:
+            raise HTTPException(status_code=404, detail="Message introuvable.")
+        return pont.etat_message(ligne)
+
+    @app.post("/pont/v1/webhook")
+    def pont_webhook_definir(body: dict = Body(...), app_pont=Depends(pont_app_lecture), s=Depends(db)):
+        """Adresse HTTPS à prévenir à chaque changement d'état de remise.
+
+        Le secret de signature est renvoyé une seule fois : vérifiez
+        `X-Wapy-Signature` (HMAC-SHA256 du corps brut) avant de croire un appel.
+        """
+        import secrets as _secrets
+        url = (body.get("url") or "").strip()
+        if len(url) > 500:
+            raise HTTPException(status_code=400, detail="URL trop longue (500 caractères maximum).")
+        ok, raison = pont.url_webhook_valide(url)
+        if not ok:
+            raise HTTPException(status_code=400, detail=raison)
+        secret = _secrets.token_urlsafe(32)
+        app_pont.webhook_url = url
+        app_pont.webhook_secret = secret
+        s.commit()
+        return {"url": url, "secret": secret,
+                "avertissement": "Conservez ce secret : il ne sera plus affiché. Il signe chaque appel (X-Wapy-Signature)."}
+
+    @app.delete("/pont/v1/webhook")
+    def pont_webhook_retirer(app_pont=Depends(pont_app_lecture), s=Depends(db)):
+        app_pont.webhook_url = None
+        app_pont.webhook_secret = None
+        s.commit()
+        return {"status": "retire"}
+
     @app.get("/pont/v1/statut")
     def pont_statut(app_pont=Depends(pont_app_lecture), s=Depends(db)):
         """État du compte et consommation. Aucune donnée de destinataire."""
         from datetime import timedelta as _td
 
         maintenant = datetime.utcnow()
+        etat_wa = wa.etat_pont(app_pont.session_name) if app_pont.session_name else "STOPPED"
         peut, motif = pont.peut_emettre(app_pont)
         return {
             "nom": app_pont.nom,
@@ -1996,7 +2074,11 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             "blocage": motif,
             "conditions_acceptees": pont.conditions_acceptees(app_pont),
             "conditions_version": pont.CONDITIONS_VERSION,
-            "numero_connecte": bool(app_pont.session_name),
+            # L'état réel de la session WAHA, pas l'existence d'un nom de
+            # session (toujours vrai depuis l'inscription).
+            "whatsapp": etat_wa,
+            "numero_connecte": etat_wa in ETATS_CONNECTE,
+            "webhook": {"url": app_pont.webhook_url or ""},
             "limites": {
                 "intervalle_min_s": app_pont.intervalle_min_s,
                 "envois_par_heure": app_pont.envois_par_heure,
@@ -2012,7 +2094,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
 
     # --- Webhook WAHA (routé par session -> tenant) ---
     @app.post("/webhook")
-    async def webhook(request: Request, s=Depends(db)):
+    async def webhook(request: Request, fond: BackgroundTasks, s=Depends(db)):
         payload = await request.json()
 
         # Session d'un compte de pont : le cerveau n'est JAMAIS appelé. On
@@ -2022,6 +2104,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         sname = payload.get("session", "")
         app_pont = s.query(models.PontApp).filter_by(session_name=sname).first() if sname else None
         if app_pont is not None:
+            if payload.get("event") == "message.ack":
+                charge = payload.get("payload") or {}
+                mid = charge.get("id")
+                if isinstance(mid, dict):
+                    mid = mid.get("_serialized") or mid.get("id")
+                ligne = pont.appliquer_ack(s, app_pont.id, str(mid or ""), pont.remise_depuis_ack(charge))
+                if ligne is not None and app_pont.webhook_url:
+                    fond.add_task(pont.notifier_remise, app_pont, ligne)
+                return {"status": "pont-ack"}
             try:
                 msg = wa.channel_pont(sname).parse_incoming(payload)
             except Exception:

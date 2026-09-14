@@ -140,6 +140,29 @@ class WahaProvider(WhatsAppChannel):
             pass
         return None
 
+    def verifier_existence(self, phone: str) -> tuple[bool | None, str]:
+        """Ce numéro a-t-il un compte WhatsApp, et sous quel chatId canonique ?
+
+        Renvoie `(True, chatId)`, `(False, "")` si WhatsApp ne le connaît pas, ou
+        `(None, "")` si la vérification elle-même a échoué : l'appelant décide
+        alors, sans confondre « pas de compte » et « WAHA injoignable ».
+        """
+        try:
+            r = requests.get(
+                f"{self.base_url}/api/contacts/check-exists",
+                params={"phone": phone, "session": self.session},
+                headers=self._headers,
+                timeout=25,
+            )
+            if r.status_code != 200:
+                return None, ""
+            data = r.json() or {}
+            if data.get("numberExists"):
+                return True, data.get("chatId") or (phone + "@c.us")
+            return False, ""
+        except Exception:
+            return None, ""
+
     def fetch_media(self, url: str):
         """Télécharge une pièce jointe (image) servie par WAHA. Renvoie (bytes, mime) ou None."""
         try:
