@@ -117,7 +117,7 @@ export const api = {
   adminTenantConversations: (id: number) => req(`/api/admin/tenants/${id}/conversations`),
   adminDeleteTenant: (id: number) => req(`/api/admin/tenants/${id}`, { method: "DELETE" }),
   adminDeletePont: (id: number) => req(`/api/admin/pont/${id}`, { method: "DELETE" }),
-  adminIncidents: () => req("/api/admin/incidents"),
+  adminIncidents: (page = 1, par_page = 20) => req(`/api/admin/incidents?page=${page}&par_page=${par_page}`),
   adminPont: () => req("/api/admin/pont"),
   adminPontStatut: (id: number, statut: string) =>
     req(`/api/admin/pont/${id}`, {

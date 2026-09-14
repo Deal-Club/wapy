@@ -6,8 +6,11 @@ et journalise un incident quand une session passe d'un état sain (WORKING) à u
 bannière sur son dashboard ; l'admin voit l'historique.
 """
 import asyncio
+import time
 import logging
 from datetime import datetime, timedelta
+
+from sqlalchemy import func
 
 from saas import models
 
@@ -169,6 +172,61 @@ def send_booking_reminders(session_factory, wa_module) -> int:
     return sent
 
 
+# --- Entretien : les tables qui ne font que grossir ---------------------------
+#
+# Sans purge, `session_incidents` gagnait quelques centaines de lignes par
+# mois (une session qui flotte entre WORKING et STARTING en produit une à
+# chaque bascule), le journal du pont n'était jamais purgé malgré sa rétention
+# déclarée, et la table d'idempotence des messages n'avait aucune borne.
+
+RETENTION_INCIDENTS_JOURS = 30
+# Idempotence des messages entrants : les rejeux de webhook arrivent dans la
+# minute, pas dans le mois. On garde les derniers, par identifiant croissant.
+MESSAGES_TRAITES_MAX = 20_000
+ENTRETIEN_TOUTES_LES = 3600.0
+
+_dernier_entretien = 0.0
+
+
+def entretien(session_factory) -> dict:
+    """Purge ce qui a dépassé sa rétention. Renvoie le décompte par table."""
+    from saas import pont
+
+    bilan = {}
+    s = session_factory()
+    try:
+        limite = datetime.utcnow() - timedelta(days=RETENTION_INCIDENTS_JOURS)
+        bilan["session_incidents"] = (
+            s.query(models.SessionIncident)
+            .filter(models.SessionIncident.created_at < limite)
+            .delete(synchronize_session=False)
+        )
+        s.commit()
+        bilan["pont_envois"] = pont.purger(s)
+        plafond = s.query(func.max(models.ProcessedMessage.id)).scalar() or 0
+        bilan["processed_messages"] = (
+            s.query(models.ProcessedMessage)
+            .filter(models.ProcessedMessage.id <= plafond - MESSAGES_TRAITES_MAX)
+            .delete(synchronize_session=False)
+        )
+        s.commit()
+    finally:
+        s.close()
+    if any(bilan.values()):
+        logger.info("Entretien de la base : %s", bilan)
+    return bilan
+
+
+def entretien_si_du(session_factory, maintenant=time.monotonic):
+    """Lance l'entretien au plus une fois par heure. None si ce n'était pas l'heure."""
+    global _dernier_entretien
+    t = maintenant()
+    if t - _dernier_entretien < ENTRETIEN_TOUTES_LES:
+        return None
+    _dernier_entretien = t
+    return entretien(session_factory)
+
+
 async def run_health_loop(session_factory, wa_module, interval: int = 120):
     """Boucle de supervision + facturation + rappels RDV (au démarrage de l'API)."""
     logger.info("Supervision + facturation + rappels démarrés (toutes les %ss).", interval)
@@ -177,6 +235,7 @@ async def run_health_loop(session_factory, wa_module, interval: int = 120):
             await asyncio.to_thread(check_once, session_factory, wa_module)
             await asyncio.to_thread(enforce_subscriptions, session_factory, wa_module)
             await asyncio.to_thread(send_booking_reminders, session_factory, wa_module)
+            await asyncio.to_thread(entretien_si_du, session_factory)
         except Exception as e:
             logger.error("Boucle santé/facturation en erreur : %s", e)
         await asyncio.sleep(interval)

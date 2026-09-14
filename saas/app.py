@@ -663,17 +663,30 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {"tenants": out}
 
     @app.get("/api/admin/incidents")
-    def admin_incidents(_=Depends(require_admin), s=Depends(db)):
+    def admin_incidents(page: int = 1, par_page: int = 20, _=Depends(require_admin), s=Depends(db)):
+        """Incidents du plus récent au plus ancien, par pages. Une page hors
+        bornes retombe sur la dernière : la liste ne renvoie jamais d'erreur
+        parce qu'une purge a fait disparaître des lignes entre deux clics."""
+        from saas import health
+        par_page = max(1, min(par_page, 100))
+        total = s.query(models.SessionIncident).count()
+        pages = max(1, -(-total // par_page))
+        page = max(1, min(page, pages))
         names = {t.id: t.name for t in s.query(models.Tenant).all()}
         rows = (
             s.query(models.SessionIncident)
-            .order_by(models.SessionIncident.id.desc()).limit(100).all()
+            .order_by(models.SessionIncident.id.desc())
+            .offset((page - 1) * par_page).limit(par_page).all()
         )
-        return {"incidents": [
-            {"tenant": names.get(r.tenant_id, str(r.tenant_id)), "status": r.status,
-             "note": r.note, "at": r.created_at.isoformat() if r.created_at else ""}
-            for r in rows
-        ]}
+        return {
+            "incidents": [
+                {"tenant": names.get(r.tenant_id, str(r.tenant_id)), "status": r.status,
+                 "note": r.note, "at": r.created_at.isoformat() if r.created_at else ""}
+                for r in rows
+            ],
+            "total": total, "page": page, "pages": pages, "par_page": par_page,
+            "retention_jours": health.RETENTION_INCIDENTS_JOURS,
+        }
 
     @app.put("/api/admin/tenants/{tid}")
     def admin_update_tenant(tid: int, body: AdminTenantIn, _=Depends(require_admin), s=Depends(db)):

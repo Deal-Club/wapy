@@ -20,6 +20,7 @@ export default function Admin() {
   const router = useRouter();
   const [tenants, setTenants] = useState<any[]>([]);
   const [incidents, setIncidents] = useState<any[]>([]);
+  const [pageInc, setPageInc] = useState({ page: 1, pages: 1, total: 0, retention: 30 });
   const [pont, setPont] = useState<any[]>([]);
   const [pontIsole, setPontIsole] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -31,7 +32,7 @@ export default function Admin() {
   async function load() {
     try {
       setTenants((await api.adminTenants()).tenants);
-      setIncidents((await api.adminIncidents()).incidents);
+      await chargerIncidents(1);
       const p = await api.adminPont();
       setPont(p.comptes);
       setPontIsole(p.waha_isole);
@@ -42,6 +43,12 @@ export default function Admin() {
       setLoading(false);
     }
   }
+  async function chargerIncidents(page: number) {
+    const r = await api.adminIncidents(page, 20);
+    setIncidents(r.incidents);
+    setPageInc({ page: r.page, pages: r.pages, total: r.total, retention: r.retention_jours ?? 30 });
+  }
+
   useEffect(() => {
     if (!getToken()) { router.replace("/login"); setAuthed(false); return; }
     setAuthed(true);
@@ -268,18 +275,44 @@ export default function Admin() {
       </div>
 
       <div className="card mt-6">
-        <h3 className="mb-3 font-display text-lg">Incidents récents (sessions WhatsApp)</h3>
+        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="font-display text-lg">Incidents récents (sessions WhatsApp)</h3>
+          <span className="text-xs text-muted">
+            {pageInc.total} au total · purgés après {pageInc.retention} jours
+          </span>
+        </div>
         {incidents.length === 0 ? (
           <p className="text-sm text-muted">Aucun incident. Toutes les sessions sont stables.</p>
         ) : (
-          <div className="space-y-1.5">
-            {incidents.map((i, k) => (
-              <div key={k} className="flex items-center justify-between rounded-lg border border-line px-3 py-2 text-sm">
-                <span><b>{i.tenant}</b> · <span className="text-brand">{i.status}</span> <span className="text-muted">({i.note})</span></span>
-                <span className="text-xs text-muted">{ago(i.at)}</span>
-              </div>
-            ))}
-          </div>
+          <>
+            <div className="space-y-1.5">
+              {incidents.map((i, k) => (
+                <div key={k} className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2 text-sm">
+                  <span className="min-w-0"><b>{i.tenant}</b> · <span className="text-brand">{i.status}</span> <span className="text-muted">({i.note})</span></span>
+                  <span className="shrink-0 text-xs text-muted">{ago(i.at)}</span>
+                </div>
+              ))}
+            </div>
+            {pageInc.pages > 1 && (
+              <nav className="mt-3 flex items-center justify-between text-sm" aria-label="Pages d'incidents">
+                <button
+                  className="btn-ghost px-3 py-1 text-xs disabled:opacity-40"
+                  disabled={pageInc.page <= 1}
+                  onClick={() => chargerIncidents(pageInc.page - 1)}
+                >
+                  ← Plus récents
+                </button>
+                <span className="text-xs text-muted">Page {pageInc.page} / {pageInc.pages}</span>
+                <button
+                  className="btn-ghost px-3 py-1 text-xs disabled:opacity-40"
+                  disabled={pageInc.page >= pageInc.pages}
+                  onClick={() => chargerIncidents(pageInc.page + 1)}
+                >
+                  Plus anciens →
+                </button>
+              </nav>
+            )}
+          </>
         )}
       </div>
       <DialogueSuppression cible={cible} onFermer={() => setCible(null)} onSupprimer={executerSuppression} />
