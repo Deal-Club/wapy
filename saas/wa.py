@@ -73,6 +73,20 @@ def demarrer_session_pont(sname: str, webhook_url: str) -> None:
     )
 
 
+def supprimer_session_pont(sname: str) -> None:
+    """Déconnecte et efface la session WhatsApp d'un compte de pont supprimé.
+    Au mieux : si l'instance ne répond pas, le compte est supprimé quand même."""
+    for method, path in (
+        ("post", f"/api/sessions/{sname}/logout"),
+        ("post", f"/api/sessions/{sname}/stop"),
+        ("delete", f"/api/sessions/{sname}"),
+    ):
+        try:
+            getattr(requests, method)(f"{WAHA_PONT_BASE_URL}{path}", headers=_entetes_pont(), timeout=15)
+        except Exception:
+            pass
+
+
 def qr_pont(sname: str) -> bytes:
     r = requests.get(f"{WAHA_PONT_BASE_URL}/api/{sname}/auth/qr?format=image",
                      headers=_entetes_pont(), timeout=30)

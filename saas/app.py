@@ -58,7 +58,7 @@ def _widget_rate_ok(key: str) -> bool:
     return True
 
 from saas.db import SessionLocal, init_db
-from saas import auth, config_repo, costs, debit, models, phone, pont, sectors, usage, wa
+from saas import auth, config_repo, costs, debit, models, phone, pont, sectors, suppression, usage, wa
 from saas.bot import process_incoming
 from saas.debounce import Regroupeur, fusionner
 from saas.store_db import DbStore
@@ -689,6 +689,27 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         s.commit()
         return {"status": "saved"}
 
+    @app.delete("/api/admin/tenants/{tid}")
+    def admin_delete_tenant(tid: int, _=Depends(require_admin), s=Depends(db)):
+        """Suppression définitive : comptes de test, inscriptions mortes.
+
+        La session WhatsApp est déconnectée d'abord : un numéro qui resterait
+        lié à une session orpheline continuerait de recevoir des messages que
+        plus personne ne lit.
+        """
+        t = s.get(models.Tenant, tid)
+        if not t:
+            raise HTTPException(status_code=404, detail="Tenant introuvable")
+        try:
+            wam.logout(t)
+        except Exception:
+            logger.exception("Session WhatsApp de l'établissement #%s non fermée", tid)
+        try:
+            compte = suppression.supprimer_tenant(s, tid, est_admin=auth.is_admin)
+        except suppression.Refus as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"status": "supprime", "lignes": compte}
+
     # --- Administration du pont développeurs -------------------------------
     #
     # Un compte de pont s'inscrit librement mais n'émet rien avant validation.
@@ -733,6 +754,22 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         a.statut = statut
         s.commit()
         return {"statut": a.statut}
+
+    @app.delete("/api/admin/pont/{pid}")
+    def admin_pont_supprimer(pid: int, _=Depends(require_admin), s=Depends(db)):
+        a = s.get(models.PontApp, pid)
+        if not a:
+            raise HTTPException(status_code=404, detail="Compte de pont introuvable")
+        if a.session_name:
+            try:
+                wam.supprimer_session_pont(a.session_name)
+            except Exception:
+                logger.exception("Session WhatsApp du pont #%s non fermée", pid)
+        try:
+            compte = suppression.supprimer_pont(s, pid)
+        except suppression.Refus as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"status": "supprime", "lignes": compte}
 
     @app.get("/api/admin/tenants/{tid}/conversations")
     def admin_tenant_conversations(tid: int, _=Depends(require_admin), s=Depends(db)):

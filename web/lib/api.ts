@@ -115,6 +115,8 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   adminTenantConversations: (id: number) => req(`/api/admin/tenants/${id}/conversations`),
+  adminDeleteTenant: (id: number) => req(`/api/admin/tenants/${id}`, { method: "DELETE" }),
+  adminDeletePont: (id: number) => req(`/api/admin/pont/${id}`, { method: "DELETE" }),
   adminIncidents: () => req("/api/admin/incidents"),
   adminPont: () => req("/api/admin/pont"),
   adminPontStatut: (id: number, statut: string) =>

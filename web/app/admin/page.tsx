@@ -53,6 +53,30 @@ export default function Admin() {
     try { await api.adminUpdateTenant(id, { [key]: value }); } catch {}
   }
 
+  /**
+   * Suppression définitive : on fait retaper le nom. Un `confirm()` se clique
+   * par réflexe ; recopier « Le Maquis du Bonheur » ne se fait pas par erreur.
+   */
+  async function supprimer(quoi: "etablissement" | "pont", id: number, nom: string) {
+    const saisie = window.prompt(
+      `Supprimer définitivement ${quoi === "pont" ? "le compte de pont" : "l'établissement"} « ${nom} » ?\n` +
+        "Conversations, fiche, abonnement et session WhatsApp partent avec. Aucun retour possible.\n\n" +
+        `Pour confirmer, recopiez : ${nom}`,
+    );
+    if (saisie === null) return;
+    if (saisie.trim() !== nom.trim()) {
+      window.alert("Le nom recopié ne correspond pas : rien n'a été supprimé.");
+      return;
+    }
+    try {
+      if (quoi === "pont") await api.adminDeletePont(id);
+      else await api.adminDeleteTenant(id);
+    } catch (e: any) {
+      window.alert(e.message || "Suppression impossible.");
+    }
+    load();
+  }
+
   if (loading) return <main className="mx-auto max-w-6xl px-4 py-10 text-sm text-muted">Chargement…</main>;
   if (panne)
     return (
@@ -108,6 +132,7 @@ export default function Admin() {
               <th className="p-2">Modèle</th>
               <th className="p-2">Plan</th>
               <th className="p-2">Statut</th>
+              <th className="p-2"></th>
             </tr>
           </thead>
           <tbody>
@@ -141,6 +166,15 @@ export default function Admin() {
                     <option value="active">actif</option>
                     <option value="suspended">suspendu</option>
                   </select>
+                </td>
+                <td className="p-2 text-right">
+                  <button
+                    onClick={() => supprimer("etablissement", t.id, t.name)}
+                    title="Supprimer définitivement cet établissement"
+                    className="btn-ghost px-3 py-1 text-xs text-red-700 hover:border-red-300 hover:text-red-800"
+                  >
+                    Supprimer
+                  </button>
                 </td>
               </tr>
             ))}
@@ -229,6 +263,13 @@ export default function Admin() {
                             Suspendre
                           </button>
                         )}
+                        <button
+                          onClick={() => supprimer("pont", p.id, p.nom)}
+                          title="Supprimer définitivement ce compte de pont"
+                          className="btn-ghost px-3 py-1 text-xs text-red-700 hover:border-red-300 hover:text-red-800"
+                        >
+                          Supprimer
+                        </button>
                       </div>
                     </td>
                   </tr>
