@@ -12,7 +12,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, UploadFile, File
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPException, Request, UploadFile, File
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
@@ -58,7 +58,7 @@ def _widget_rate_ok(key: str) -> bool:
     return True
 
 from saas.db import SessionLocal, init_db
-from saas import auth, config_repo, costs, debit, models, phone, pont, sectors, suppression, usage, wa
+from saas import auth, config_repo, costs, debit, models, phone, pont, sectors, suppression, telegram, usage, wa
 from saas.bot import process_incoming
 from saas.debounce import Regroupeur, fusionner
 from saas.store_db import DbStore
@@ -219,6 +219,12 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         @app.on_event("startup")
         def _startup():
             init_db()
+            # Telegram rappelle cette URL quand l'opérateur presse un bouton.
+            # Au mieux : sans bot configuré, rien ne se passe.
+            try:
+                telegram.installer_webhook(f"{PUBLIC_URL}/telegram/webhook")
+            except Exception:
+                logger.exception("Telegram : installation du webhook impossible")
 
         @app.on_event("startup")
         async def _start_health():
@@ -391,13 +397,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {"status": "envoye"}
 
     @app.post("/auth/signup")
-    def signup(request: Request, body: SignupIn, s=Depends(db)):
+    def signup(request: Request, body: SignupIn, fond: BackgroundTasks, s=Depends(db)):
         _borner(request, "signup", ip=(10, UNE_HEURE))
         try:
             user, tenant = _ouvrir_etablissement(s, body.email, body.password, body.resto_nom)
         except auth.SignupError as e:
             raise HTTPException(status_code=400, detail=str(e))
         _envoyer_verification("etablissement", user)
+        # Après la réponse : l'inscrit n'attend pas que Telegram réponde.
+        fond.add_task(telegram.inscription_etablissement, user, tenant)
         return {"token": auth.token_pour(user), "tenant": {"id": tenant.id, "name": tenant.name}}
 
     @app.post("/auth/login")
@@ -506,7 +514,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return bool(nonce) and d.get("nonce") == nonce
 
     @app.get("/auth/google/callback")
-    def google_fin(request: Request, code: str = "", state: str = "", s=Depends(db)):
+    def google_fin(request: Request, fond: BackgroundTasks, code: str = "", state: str = "", s=Depends(db)):
         from saas import google_login
         nonce = request.cookies.get(COOKIE_NONCE, "")
         espace = next((e for e in google_login.ESPACES if _state_valide(state, google_login.purpose(e), nonce)), None)
@@ -521,11 +529,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             nom = (p.get("name") or email.split("@", 1)[0]).strip()
             comptes = dict(auth.comptes_par_email(s, email))
             if espace == "pont":
-                compte = comptes.get("pont") or pont.inscrire(s, nom, email, auth.gen_password(24))
+                compte = comptes.get("pont")
+                if not compte:
+                    compte = pont.inscrire(s, nom, email, auth.gen_password(24))
+                    fond.add_task(telegram.inscription_pont, compte)
             else:
                 compte = comptes.get("etablissement")
                 if not compte:
-                    compte, _ = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
+                    compte, tenant_neuf = _ouvrir_etablissement(s, email, auth.gen_password(24), nom)
+                    fond.add_task(telegram.inscription_etablissement, compte, tenant_neuf)
             if not auth.est_verifie(compte):
                 # Google atteste l'adresse. Si le compte existait sans avoir été
                 # vérifié, il a pu être ouvert par un tiers au nom de cette
@@ -767,6 +779,43 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         a.statut = statut
         s.commit()
         return {"statut": a.statut}
+
+    # --- Retour Telegram : un bouton pressé par l'opérateur -----------------
+    #
+    # Même règle que l'écran admin : pas d'activation sans conditions
+    # acceptées. Le secret d'en-tête et le chat de l'opérateur sont vérifiés
+    # avant de lire quoi que ce soit.
+    @app.post("/telegram/webhook")
+    def telegram_webhook(update: dict = Body(...), s=Depends(db),
+                         x_telegram_bot_api_secret_token: str = Header(None)):
+        lu = telegram.lire_action(update)
+        chat = ((lu[3] if lu else {}).get("chat") or {}).get("id")
+        if not telegram.requete_legitime(x_telegram_bot_api_secret_token, chat):
+            raise HTTPException(status_code=403, detail="refusé")
+        if not lu:
+            return {"ok": True}
+        id_cb, action, pid, message = lu
+        a = s.get(models.PontApp, pid)
+        if not a:
+            telegram.repondre_callback(id_cb, "Compte introuvable (supprimé ?).")
+            return {"ok": True}
+        if action == "valider":
+            if not pont.conditions_acceptees(a):
+                telegram.repondre_callback(id_cb, "Il n'a pas encore accepté les conditions : à revoir plus tard.")
+                return {"ok": True}
+            a.statut = "actif"
+            verdict = "✅ Validé depuis Telegram."
+        elif action == "suspendre":
+            a.statut = "suspendu"
+            verdict = "⛔ Suspendu depuis Telegram."
+        else:
+            telegram.repondre_callback(id_cb, "Action inconnue.")
+            return {"ok": True}
+        s.commit()
+        logger.warning("Pont #%s « %s » : %s", pid, a.nom, verdict)
+        telegram.repondre_callback(id_cb, verdict)
+        telegram.conclure_message(message, verdict)
+        return {"ok": True, "statut": a.statut}
 
     @app.delete("/api/admin/pont/{pid}")
     def admin_pont_supprimer(pid: int, _=Depends(require_admin), s=Depends(db)):
@@ -1743,7 +1792,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         }
 
     @app.post("/pont/auth/inscription")
-    def pont_inscription(request: Request, body: dict = Body(...), s=Depends(db)):
+    def pont_inscription(request: Request, fond: BackgroundTasks, body: dict = Body(...), s=Depends(db)):
         _borner(request, "signup", ip=(10, UNE_HEURE))
         try:
             compte = pont.inscrire(s, body.get("nom") or "", body.get("email") or "",
@@ -1751,6 +1800,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         _envoyer_verification("pont", compte)
+        fond.add_task(telegram.inscription_pont, compte)
         return {"token": pont.token_pour(compte), "compte": _etat_compte(s, compte)}
 
     @app.post("/pont/auth/connexion")
@@ -1777,8 +1827,13 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return {"token": pont.token_pour(compte)}
 
     @app.post("/pont/v1/conditions")
-    def pont_accepter_conditions(compte=Depends(pont_compte), s=Depends(db)):
+    def pont_accepter_conditions(fond: BackgroundTasks, compte=Depends(pont_compte), s=Depends(db)):
+        deja = pont.conditions_acceptees(compte)
         pont.accepter_conditions(s, compte)
+        # C'est ici que la décision devient possible : les boutons partent
+        # maintenant, pas à l'inscription où valider serait refusé.
+        if not deja and compte.statut == "en_attente":
+            fond.add_task(telegram.pont_a_valider, compte)
         return _etat_compte(s, compte)
 
     @app.post("/pont/v1/cle")

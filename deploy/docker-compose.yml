@@ -65,6 +65,11 @@ services:
       # Google (`/api/google/callback`) : toute autre valeur doit être enregistrée
       # dans le client OAuth, sinon la connexion Agenda échoue en redirect_uri_mismatch.
       - PUBLIC_URL=${PUBLIC_URL:-https://wapy.pro}
+      # Telegram opérateur : inscriptions, validation des comptes de pont
+      # depuis le téléphone. Le secret protège le webhook (saas/telegram.py).
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET:-}
       - SMTP_HOST=${SMTP_HOST:-}
       - SMTP_PORT=${SMTP_PORT:-587}
       - SMTP_SECURE=${SMTP_SECURE:-}
