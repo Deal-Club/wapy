@@ -57,7 +57,7 @@ def _client(sf, monkeypatch, etat="WORKING"):
     assert hasattr(wa, "channel_pont")
     monkeypatch.setattr(wa, "channel_pont", lambda sname: _Canal())
     monkeypatch.setattr(wa, "etat_pont", lambda sname: etat)
-    monkeypatch.setattr(wa, "mettre_a_jour_webhooks_pont", lambda *a, **k: True)
+    monkeypatch.setattr(wa, "aligner_webhooks_pont", lambda *a, **k: "deja-a-jour")
     # Résolution DNS simulée : « monapp.bj » est public, « interne » ne l'est pas.
     monkeypatch.setattr(pont, "_adresses", lambda hote: ["10.0.0.5"] if hote == "interne" else ["93.184.216.34"])  # 203.0.113.x est réservé (TEST-NET), non « global »
     return TestClient(create_app(session_factory=sf))

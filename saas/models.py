@@ -267,6 +267,9 @@ class PontApp(Base):
     # signer, pas a authentifier — il ne donne acces a rien chez nous.
     webhook_url = Column(String(500))
     webhook_secret = Column(String(128))
+    # Dernier etat observe de la session WhatsApp (WORKING, FAILED...). La
+    # supervision ne previent qu'au changement (cf. health.superviser_ponts).
+    wa_etat = Column(String(30))
     # Conditions d'utilisation : tant qu'elles ne sont pas acceptees, aucun envoi.
     # Horodatage et non booleen : en cas de litige, la question est « quand », pas
     # « si ». La version acceptee est figee pour que reediter le texte n'efface

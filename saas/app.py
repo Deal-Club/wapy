@@ -233,8 +233,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 s = sf()
                 try:
                     for a in s.query(models.PontApp).filter(models.PontApp.session_name != "").all():
-                        ok = wam.mettre_a_jour_webhooks_pont(a.session_name, WEBHOOK_URL)
-                        logger.info("Pont %s : webhooks WAHA %s", a.session_name, "alignés" if ok else "non modifiés")
+                        issue = wam.aligner_webhooks_pont(a.session_name, WEBHOOK_URL)
+                        if issue != "deja-a-jour":
+                            logger.info("Pont %s : webhooks WAHA %s", a.session_name, issue)
                 finally:
                     s.close()
 
@@ -1899,6 +1900,10 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             raise HTTPException(status_code=403, detail=motif)
         return app_pont
 
+    # États WAHA où le numéro ne peut rien émettre. STARTING n'y est pas : une
+    # session qui redémarre revient seule en quelques secondes.
+    ETATS_NUMERO_DECONNECTE = ("FAILED", "STOPPED", "SCAN_QR_CODE")
+
     def _pont_envoyer(s, app_pont, destinataire: str, texte: str, genre: str,
                       idempotence: str) -> dict:
         """Chemin commun aux deux points d'entrée. Ne renvoie jamais le contenu."""
@@ -1921,6 +1926,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 status_code=400,
                 detail=f"Message vide ou trop long (maximum {pont.MAX_TEXTE} caractères).",
             )
+
+        # Numéro non connecté (session tombée, QR à rescanner) : on le dit tout
+        # de suite, sans interroger WhatsApp ni rien compter. Avant, chaque envoi
+        # allait buter sur WAHA (« Session status is not as expected ») et
+        # revenait en 502 : 53 fois pour un seul compte en production. Un état
+        # inconnu (WAHA injoignable pour cette question) ne bloque pas.
+        etat_session = wa.etat_pont(app_pont.session_name)
+        if etat_session in ETATS_NUMERO_DECONNECTE:
+            pont.journaliser(s, app_pont.id, idempotence, "", genre, len(texte), "refuse", "numero-deconnecte")
+            raise HTTPException(status_code=503, detail="numero-deconnecte", headers={"Retry-After": "60"})
 
         canal = wa.channel_pont(app_pont.session_name)
         # Le numéro existe-t-il sur WhatsApp, et sous quelle forme ? WhatsApp
@@ -2095,6 +2110,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     # --- Webhook WAHA (routé par session -> tenant) ---
     @app.post("/webhook")
     async def webhook(request: Request, fond: BackgroundTasks, s=Depends(db)):
+        # WAHA seul, sur le réseau interne (`http://api:8000/webhook`). Tout ce
+        # qui traverse le reverse-proxy porte `X-Forwarded-For` : refusé avant de
+        # lire quoi que ce soit. Sans cette barrière, n'importe qui forgeait un
+        # « STOP » pour une session `pont{id}` (noms prévisibles) et désabonnait
+        # un numéro arbitraire, ou faisait tourner le modèle d'un établissement.
+        # Caddy ne publie plus cette route ; ceci tient même s'il la republiait.
+        if request.headers.get("x-forwarded-for"):
+            logger.warning("Webhook WAHA refusé : appel venu du proxy (%s)", debit.ip_client(request))
+            raise HTTPException(status_code=403, detail="Réservé au service WhatsApp interne.")
         payload = await request.json()
 
         # Session d'un compte de pont : le cerveau n'est JAMAIS appelé. On
@@ -2132,7 +2156,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             new = (payload.get("payload") or {}).get("status") or ""
             row = s.query(models.WaSession).filter_by(tenant_id=tenant.id).first()
             if row and new:
-                if row.status == "WORKING" and new != "WORKING":
+                from saas import health as _health
+                if _health.est_incident(row.status, new):
                     s.add(models.SessionIncident(tenant_id=tenant.id, status=new, note=f"{row.status} -> {new}"))
                 row.status = new
                 if new == "WORKING":

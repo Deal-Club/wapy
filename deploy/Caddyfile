@@ -15,7 +15,10 @@ http://wapy.pro, http://www.wapy.pro {
 	# le même préfixe n'était pas jointe.
 	# `/health` : la supervision doit atteindre l'API, pas une 404 de Next.
 	# `/telegram/*` : retour des boutons pressés par l'opérateur (saas/telegram.py).
-	@backend path /api/* /auth/* /pont/* /webhook /webhook/* /media/* /health /telegram/*
+	# `/webhook` nu n'est PAS publié : WAHA l'appelle en interne (api:8000). Publié,
+	# il laissait n'importe qui forger des évènements WhatsApp. `/webhook/*` reste
+	# ouvert pour les tiers qui signent leurs appels (GeniusPay).
+	@backend path /api/* /auth/* /pont/* /webhook/* /media/* /health /telegram/*
 	handle @backend {
 		reverse_proxy api:8000
 	}

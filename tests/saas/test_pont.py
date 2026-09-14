@@ -77,7 +77,10 @@ def _client(sf, monkeypatch=None):
     # l'instance dediee, et le test la ressuscitait. La suite etait verte pendant
     # que la production renvoyait 502 sur chaque envoi.
     assert hasattr(wa, "channel_pont"), "wa.channel_pont a disparu : le faux masquerait le manque"
+    assert hasattr(wa, "etat_pont"), "wa.etat_pont a disparu : le faux masquerait le manque"
     wa.channel_pont = lambda sname: _Canal()
+    # Numéro connecté : les verrous testés ici viennent après cette question.
+    wa.etat_pont = lambda sname: "WORKING"
     return TestClient(create_app(session_factory=sf))
 
 

@@ -6,6 +6,7 @@ et journalise un incident quand une session passe d'un état sain (WORKING) à u
 bannière sur son dashboard ; l'admin voit l'historique.
 """
 import asyncio
+import os
 import time
 import logging
 from datetime import datetime, timedelta
@@ -20,6 +21,19 @@ WORKING = "WORKING"
 # États qui exigent une action du propriétaire (reconnexion / re-scan).
 DOWN_STATES = {"FAILED", "STOPPED"}
 SCAN_STATES = {"SCAN_QR_CODE", "STARTING", "UNPAIRED"}
+
+
+# Reconnexion automatique de WAHA : la connexion à WhatsApp tombe quelques
+# fois par jour (« Connection Terminated ») et revient seule en quelques
+# secondes, en passant par STARTING. Ce n'est pas une panne. Les compter comme
+# incidents avait produit 383 lignes en cinq semaines pour deux sessions qui
+# fonctionnaient, et affiché des établissements « à surveiller » à tort.
+ETATS_TRANSITOIRES = {"STARTING"}
+
+
+def est_incident(ancien: str, nouveau: str) -> bool:
+    """Une session saine qui passe dans un état qui demande une action."""
+    return ancien == WORKING and nouveau != WORKING and nouveau not in ETATS_TRANSITOIRES
 
 
 def classify(status: str) -> str:
@@ -49,7 +63,7 @@ def check_once(session_factory, wa_module) -> int:
                 continue
             old = row.status
             # Transition d'un état sain vers un état dégradé -> incident.
-            if old == WORKING and new != WORKING:
+            if est_incident(old, new):
                 s.add(models.SessionIncident(
                     tenant_id=row.tenant_id, status=new, note=f"{old} -> {new}"
                 ))
@@ -227,6 +241,77 @@ def entretien_si_du(session_factory, maintenant=time.monotonic):
     return entretien(session_factory)
 
 
+# --- Sessions de pont -----------------------------------------------------------
+#
+# Un compte de pont actif dont le numéro tombe ne peut plus rien émettre, et
+# rien ne le disait : ni à l'opérateur, ni au développeur, qui ne découvrait la
+# panne qu'aux 502 de ses envois.
+
+ETATS_PONT_EN_PANNE = {"FAILED", "STOPPED", "SCAN_QR_CODE"}
+
+
+def _prevenir_developpeur(app, etat: str) -> None:
+    from saas import notify
+
+    lignes = [
+        f"Le numéro WhatsApp relié à « {app.nom} » ne répond plus (état : {etat}).",
+        "Tant qu'il n'est pas reconnecté, vos envois reçoivent une réponse 503 numero-deconnecte et rien n'est compté.",
+        "Ouvrez la console développeurs, puis reconnectez le numéro en scannant le QR code.",
+    ]
+    url = f"{os.environ.get('PUBLIC_URL', 'https://wapy.pro').rstrip('/')}/developpeurs/console"
+    notify.send_email(
+        app.email,
+        "Wapy — votre numéro WhatsApp (pont) est déconnecté",
+        "\n".join(lignes) + f"\n\n{url}\n",
+        notify.render_email("Votre numéro est déconnecté", "Le pont ne peut plus émettre.", lignes,
+                            "Ouvrir la console", url),
+    )
+
+
+def superviser_ponts(session_factory, wa_module) -> int:
+    """Compare l'état de chaque session de pont au précédent. Renvoie le
+    nombre de pannes signalées.
+
+    - Compte actif qui passe en panne (ou déjà en panne au premier passage) :
+      Telegram à l'opérateur, e-mail au développeur. Une fois, pas à chaque tour.
+    - Retour à WORKING après une panne : Telegram à l'opérateur.
+    - État inconnu (WAHA injoignable) ou STARTING : on ne conclut rien.
+    """
+    from saas import telegram
+
+    signalees = 0
+    s = session_factory()
+    try:
+        for a in s.query(models.PontApp).filter(models.PontApp.session_name != "").all():
+            etat = wa_module.etat_pont(a.session_name)
+            if etat in ("UNKNOWN", "", "STARTING", None):
+                continue
+            avant = a.wa_etat
+            if etat == avant:
+                continue
+            a.wa_etat = etat
+            s.commit()
+            if a.statut != "actif":
+                continue
+            if etat in ETATS_PONT_EN_PANNE and avant not in ETATS_PONT_EN_PANNE:
+                signalees += 1
+                logger.warning("Pont %s « %s » : numéro en panne (%s -> %s)", a.session_name, a.nom, avant, etat)
+                telegram.envoyer(
+                    f"📵 <b>Pont : numéro déconnecté</b>\n{a.nom} ({a.email})\n"
+                    f"Session {a.session_name} : {avant or 'inconnu'} → {etat}\n"
+                    "Ses envois répondent 503 jusqu'à reconnexion. Le développeur est prévenu par e-mail."
+                )
+                try:
+                    _prevenir_developpeur(a, etat)
+                except Exception:
+                    logger.exception("Pont %s : e-mail de panne non envoyé", a.session_name)
+            elif etat == WORKING and avant in ETATS_PONT_EN_PANNE:
+                telegram.envoyer(f"✅ <b>Pont rétabli</b>\n{a.nom} : session {a.session_name} de nouveau WORKING.")
+    finally:
+        s.close()
+    return signalees
+
+
 async def run_health_loop(session_factory, wa_module, interval: int = 120):
     """Boucle de supervision + facturation + rappels RDV (au démarrage de l'API)."""
     logger.info("Supervision + facturation + rappels démarrés (toutes les %ss).", interval)
@@ -236,6 +321,8 @@ async def run_health_loop(session_factory, wa_module, interval: int = 120):
             await asyncio.to_thread(enforce_subscriptions, session_factory, wa_module)
             await asyncio.to_thread(send_booking_reminders, session_factory, wa_module)
             await asyncio.to_thread(entretien_si_du, session_factory)
+            if hasattr(wa_module, "etat_pont"):
+                await asyncio.to_thread(superviser_ponts, session_factory, wa_module)
         except Exception as e:
             logger.error("Boucle santé/facturation en erreur : %s", e)
         await asyncio.sleep(interval)

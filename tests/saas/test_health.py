@@ -108,3 +108,23 @@ def test_send_booking_reminders_ne_leve_pas():
             envoyes.append((chat_id, text))
 
     assert health.send_booking_reminders(sf, _Wa()) >= 0
+
+
+def test_une_reconnexion_automatique_n_est_pas_un_incident():
+    """WORKING -> STARTING : WAHA se reconnecte seul. Pas d'incident ; une vraie
+    panne (FAILED) en reste un."""
+    assert health.est_incident("WORKING", "STARTING") is False
+    assert health.est_incident("WORKING", "FAILED") is True
+    assert health.est_incident("WORKING", "SCAN_QR_CODE") is True
+    assert health.est_incident("STARTING", "FAILED") is False  # déjà hors de WORKING
+
+    sf = _sf()
+    s = sf()
+    _, t = auth.signup(s, "a@b.com", "x", "T")
+    sname = f"t{t.id}"
+    s.add(models.WaSession(tenant_id=t.id, session_name=sname, status="WORKING"))
+    s.commit()
+    assert health.check_once(sf, _FakeWa({sname: "STARTING"})) == 0
+    s2 = sf()
+    assert s2.query(models.SessionIncident).count() == 0
+    assert s2.query(models.WaSession).first().status == "STARTING"

@@ -78,13 +78,19 @@ def demarrer_session_pont(sname: str, webhook_url: str) -> None:
 EVENEMENTS_PONT = ["message", "session.status", "message.ack"]
 
 
-def mettre_a_jour_webhooks_pont(sname: str, webhook_url: str) -> bool:
-    """Aligne la configuration d'une session existante sur `EVENEMENTS_PONT`.
+def config_session_pont(sname: str) -> dict | None:
+    """Configuration actuelle d'une session de pont, ou None si introuvable."""
+    try:
+        r = requests.get(f"{WAHA_PONT_BASE_URL}/api/sessions/{sname}",
+                         headers=_entetes_pont(), timeout=15)
+        if r.status_code != 200:
+            return None
+        return (r.json() or {}).get("config") or {}
+    except Exception:
+        return None
 
-    Les sessions créées avant l'ajout de `message.ack` ne le recevaient pas.
-    Au mieux : une session que WAHA refuse de reconfigurer garde son ancienne
-    liste jusqu'à sa prochaine connexion, qui la recrée complète.
-    """
+
+def _put_config_pont(sname: str, webhook_url: str) -> bool:
     try:
         r = requests.put(
             f"{WAHA_PONT_BASE_URL}/api/sessions/{sname}",
@@ -97,6 +103,26 @@ def mettre_a_jour_webhooks_pont(sname: str, webhook_url: str) -> bool:
         return r.status_code < 300
     except Exception:
         return False
+
+
+def aligner_webhooks_pont(sname: str, webhook_url: str) -> str:
+    """Donne à une session existante les évènements de `EVENEMENTS_PONT`,
+    seulement s'ils lui manquent.
+
+    WAHA REDÉMARRE une session à chaque PUT de sa configuration. Reconfigurer
+    sans regarder coupait donc chaque numéro de développeur à chaque
+    déploiement (constaté le 14/09/2026 sur `pont2`). On lit d'abord, on
+    n'écrit que si nécessaire : une fois par session, au plus.
+    """
+    config = config_session_pont(sname)
+    if config is None:
+        return "introuvable"
+    evenements = set()
+    for w in config.get("webhooks") or []:
+        evenements.update(w.get("events") or [])
+    if set(EVENEMENTS_PONT) <= evenements:
+        return "deja-a-jour"
+    return "reconfiguree" if _put_config_pont(sname, webhook_url) else "echec"
 
 
 def supprimer_session_pont(sname: str) -> None:

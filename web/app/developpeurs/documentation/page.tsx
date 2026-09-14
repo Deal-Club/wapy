@@ -49,7 +49,8 @@ const ERREURS: [string, string, string][] = [
   ["403", "Envoi interdit", "conditions-non-acceptees, compte-non-valide, compte-suspendu, aucune-cle, destinataire-desabonne."],
   ["404", "Destinataire inexistant", "destinataire-inexistant : ce numéro n'a pas de compte WhatsApp. Rien n'est envoyé ni compté."],
   ["429", "Limite atteinte", "trop-rapide, plafond-horaire, plafond-journalier, plafond-otp-destinataire. L'en-tête Retry-After indique le délai."],
-  ["502", "WhatsApp injoignable", "Votre numéro n'a pas pu émettre : session déconnectée ou WhatsApp indisponible."],
+  ["502", "WhatsApp injoignable", "Votre numéro n'a pas pu émettre alors qu'il semblait connecté. Réessayez avec la même clé d'idempotence."],
+  ["503", "Numéro déconnecté", "numero-deconnecte : la session WhatsApp de votre compte est tombée ou attend un scan de QR. Rien n'est envoyé ni compté ; reconnectez le numéro depuis la console. Vous êtes aussi prévenu par e-mail."],
 ];
 
 export default function DocumentationPont() {
