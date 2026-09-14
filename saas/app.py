@@ -1876,9 +1876,24 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 "avertissement": "Notez-la maintenant : elle ne sera plus jamais affichée."}
 
     @app.post("/pont/v1/whatsapp/connexion")
-    def pont_wa_connexion(compte=Depends(pont_compte), s=Depends(db)):
+    def pont_wa_connexion(body: dict = Body(default={}), compte=Depends(pont_compte), s=Depends(db)):
+        """Lie un numéro WhatsApp au pont.
+
+        Relancer une session **détruit** la précédente : le numéro lié est
+        déconnecté et doit rescanner un QR code. Tant que la session marche, on
+        exige donc un « remplacer » explicite. Sans ce garde-fou, le bouton
+        « Reconnecter un autre numéro » coupait le pont au premier clic, sans
+        rien demander : six déconnexions subies le 14/09/2026, dont une session
+        laissée en FAILED.
+        """
         if not pont.conditions_acceptees(compte):
             raise HTTPException(status_code=403, detail="conditions-non-acceptees")
+        if wa.etat_pont(compte.session_name) == "WORKING" and not (body or {}).get("remplacer"):
+            raise HTTPException(
+                status_code=409,
+                detail="deja-connecte : relancer déconnecterait le numéro actuel. "
+                       "Renvoyez {\"remplacer\": true} pour le remplacer volontairement.",
+            )
         wa.demarrer_session_pont(compte.session_name, WEBHOOK_URL)
         return {"session": compte.session_name, "whatsapp": wa.etat_pont(compte.session_name)}
 

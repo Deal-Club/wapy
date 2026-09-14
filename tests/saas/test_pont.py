@@ -675,3 +675,50 @@ def test_statut_ne_divulgue_aucun_destinataire():
     assert r.status_code == 200
     assert "22990000001" not in r.text
     assert r.json()["consommation"]["derniere_heure"] == 1
+
+
+def test_relancer_une_session_qui_marche_exige_un_remplacement_explicite(monkeypatch):
+    """Relancer detruit la session en place : le numero lie est deconnecte et
+    doit rescanner. Le bouton « Reconnecter un autre numero » le faisait au
+    premier clic, sans rien demander — six deconnexions subies le 14/09/2026.
+    """
+    from saas import wa as _wa
+
+    sf = _factory()
+    c = _client(sf)  # pose lui-meme etat_pont = WORKING : patcher apres, pas avant
+    demarrages = []
+    monkeypatch.setattr(_wa, "demarrer_session_pont",
+                        lambda sname, url: demarrages.append(sname))
+    monkeypatch.setattr(_wa, "etat_pont", lambda sname: "WORKING")
+
+    token, _ = _inscrire(c)
+    ent = {"Authorization": f"Bearer {token}"}
+    c.post("/pont/v1/conditions", headers=ent)
+
+    r = c.post("/pont/v1/whatsapp/connexion", headers=ent)
+    assert r.status_code == 409
+    assert demarrages == [], "la session vivante a ete detruite malgre le refus"
+
+    r = c.post("/pont/v1/whatsapp/connexion", headers=ent, json={"remplacer": True})
+    assert r.status_code == 200
+    assert len(demarrages) == 1
+
+
+def test_une_session_arretee_se_connecte_sans_confirmation(monkeypatch):
+    """Le garde-fou ne doit pas gener la premiere connexion : il n'y a alors
+    aucun numero a deconnecter."""
+    from saas import wa as _wa
+
+    sf = _factory()
+    c = _client(sf)
+    demarrages = []
+    monkeypatch.setattr(_wa, "demarrer_session_pont",
+                        lambda sname, url: demarrages.append(sname))
+    monkeypatch.setattr(_wa, "etat_pont", lambda sname: "STOPPED")
+
+    token, _ = _inscrire(c)
+    ent = {"Authorization": f"Bearer {token}"}
+    c.post("/pont/v1/conditions", headers=ent)
+
+    assert c.post("/pont/v1/whatsapp/connexion", headers=ent).status_code == 200
+    assert len(demarrages) == 1

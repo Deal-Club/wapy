@@ -78,7 +78,13 @@ export const pont = {
   accepterConditions: (): Promise<Compte> => req("/pont/v1/conditions", { method: "POST" }),
   nouvelleCle: (): Promise<{ cle: string; prefixe: string; avertissement: string }> =>
     req("/pont/v1/cle", { method: "POST" }),
-  connecterWhatsApp: () => req("/pont/v1/whatsapp/connexion", { method: "POST" }),
+  /**
+   * Lie un numéro WhatsApp. `remplacer` est obligatoire quand une session
+   * tourne déjà : relancer détruit la précédente et force un nouveau scan.
+   * Sans lui, l'API répond 409 plutôt que de couper le pont en silence.
+   */
+  connecterWhatsApp: (remplacer = false) =>
+    req("/pont/v1/whatsapp/connexion", json({ remplacer })),
   /**
    * Récupère le QR et en fait une URL d'objet locale.
    *

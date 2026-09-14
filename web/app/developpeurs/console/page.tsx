@@ -21,6 +21,9 @@ export default function ConsoleDeveloppeur() {
   const [compte, setCompte] = useState<Compte | null>(null);
   const [cle, setCle] = useState("");
   const [qr, setQr] = useState("");
+  // Relancer une session connectee deconnecte le numero en place. Le geste doit
+  // etre demande deux fois : un bouton se clique par reflexe.
+  const [confirmerRemplacement, setConfirmerRemplacement] = useState(false);
   const [err, setErr] = useState("");
   const [occupe, setOccupe] = useState(false);
 
@@ -206,19 +209,57 @@ export default function ConsoleDeveloppeur() {
             État : <span className="font-semibold">{connecte ? "connecté" : compte.whatsapp}</span>
           </p>
           <div className="mt-4 flex flex-wrap gap-3">
-            <button
-              disabled={occupe}
-              onClick={() =>
-                agir(async () => {
-                  // Le QR est récupéré par l'effet ci-dessus dès que la session
-                  // passe à « à scanner » : rien à charger ici.
-                  await pont.connecterWhatsApp();
-                })
-              }
-              className="btn-ghost"
-            >
-              {connecte ? "Reconnecter un autre numéro" : "Connecter mon numéro"}
-            </button>
+            {connecte && !confirmerRemplacement ? (
+              <button
+                disabled={occupe}
+                onClick={() => setConfirmerRemplacement(true)}
+                className="btn-ghost"
+              >
+                Remplacer le numéro connecté
+              </button>
+            ) : connecte ? (
+              <div className="w-full rounded-lg border border-amber-300 bg-amber-50 p-3">
+                <p className="text-sm">
+                  <strong>Le numéro actuellement connecté sera déconnecté.</strong> Le pont
+                  cessera d’émettre jusqu’à ce qu’un numéro ait scanné le nouveau QR code.
+                </p>
+                <div className="mt-3 flex gap-3">
+                  <button
+                    disabled={occupe}
+                    onClick={() =>
+                      agir(async () => {
+                        await pont.connecterWhatsApp(true);
+                        setConfirmerRemplacement(false);
+                      })
+                    }
+                    className="btn-ghost"
+                  >
+                    Oui, déconnecter et remplacer
+                  </button>
+                  <button
+                    disabled={occupe}
+                    onClick={() => setConfirmerRemplacement(false)}
+                    className="btn-ghost"
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                disabled={occupe}
+                onClick={() =>
+                  agir(async () => {
+                    // Le QR est récupéré par l'effet ci-dessus dès que la session
+                    // passe à « à scanner » : rien à charger ici.
+                    await pont.connecterWhatsApp();
+                  })
+                }
+                className="btn-ghost"
+              >
+                Connecter mon numéro
+              </button>
+            )}
           </div>
           {compte.whatsapp === "SCAN_QR_CODE" && (
             <div className="mt-4">
