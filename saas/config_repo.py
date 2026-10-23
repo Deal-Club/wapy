@@ -9,6 +9,8 @@ Structure `data` :
 
 `build_fiche_text` aplati le tout pour le cerveau (format identique attendu).
 """
+import copy
+
 from saas import models
 
 EMPTY = {
@@ -36,7 +38,9 @@ DOC_CHARS = 6000
 def get_config(session, tenant_id: int) -> dict:
     row = session.get(models.BusinessConfig, tenant_id)
     data = dict(row.data) if row and row.data else {}
-    return {**EMPTY, **data}
+    # Copie profonde : sans elle, les listes de EMPTY sont partagées et la FAQ
+    # ajoutée pour un établissement apparaît chez tous ceux dont la fiche est vide.
+    return copy.deepcopy({**EMPTY, **data})
 
 
 def save_config(session, tenant_id: int, data: dict) -> None:

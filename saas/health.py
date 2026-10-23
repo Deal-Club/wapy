@@ -321,6 +321,8 @@ async def run_health_loop(session_factory, wa_module, interval: int = 120):
             await asyncio.to_thread(enforce_subscriptions, session_factory, wa_module)
             await asyncio.to_thread(send_booking_reminders, session_factory, wa_module)
             await asyncio.to_thread(entretien_si_du, session_factory)
+            from saas import relance
+            await asyncio.to_thread(relance.cycle, session_factory)
             if hasattr(wa_module, "etat_pont"):
                 await asyncio.to_thread(superviser_ponts, session_factory, wa_module)
         except Exception as e:

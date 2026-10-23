@@ -118,6 +118,17 @@ class SessionIncident(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class Relance(Base):
+    """E-mail de relance déjà envoyé à un compte (cf. saas/relance.py).
+
+    Sert à ne jamais envoyer deux fois la même étape, et à espacer les envois."""
+    __tablename__ = "relances"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    kind = Column(String(30), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class Conversation(Base):
     __tablename__ = "conversations"
     id = Column(Integer, primary_key=True)

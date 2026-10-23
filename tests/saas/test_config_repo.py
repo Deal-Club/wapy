@@ -43,3 +43,15 @@ def test_get_config_defaults_empty():
     _, t = auth.signup(s, "a@b.com", "x", "T")
     cfg = config_repo.get_config(s, t.id)
     assert cfg["sector"] == "" and cfg["infos"] == [] and cfg["tables"] == []
+
+
+def test_une_fiche_vide_ne_partage_pas_ses_listes_avec_une_autre():
+    from sqlalchemy.orm import sessionmaker
+    from saas import config_repo
+    from saas.db import Base, make_engine
+
+    eng = make_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    s = sessionmaker(bind=eng, future=True)()
+    config_repo.get_config(s, 1)["faq"].append({"question": "q", "reponse": "r"})
+    assert config_repo.get_config(s, 2)["faq"] == []
