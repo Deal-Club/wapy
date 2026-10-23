@@ -25,7 +25,7 @@ export const metadata: Metadata = {
   // 155 caractères maximum : au-delà, Google tronque et choisit lui-même où.
   // `tests/metadonnees.test.ts` mesure la description réellement exportée.
   description:
-    "Wapy répond à vos clients sur WhatsApp (questions, commandes, réservations) avec vos informations. Tout secteur, sans code, sept jours d'essai.",
+    "Wapy répond à vos clients sur WhatsApp (questions, commandes, réservations) avec vos informations. Tout secteur, sans code, trente jours d'essai.",
   keywords: [
     "assistant WhatsApp",
     "chatbot WhatsApp",
@@ -61,7 +61,7 @@ export const metadata: Metadata = {
   qui ne déclenche pas de transfert (brain/brain.py:53-55,134-138), reprise de
   main par citation de l'alerte ou depuis le tableau de bord (saas/bot.py:55-100,
   saas/app.py:786-799), cloisonnement par établissement et mots de passe hachés
-  (saas/auth.py:20-28), essai de 7 jours facturé ensuite en francs CFA
+  (saas/auth.py:20-28), essai de 30 jours facturé ensuite en francs CFA
   (saas/billing.py:14-15). Aucun quota de conversations n'est annoncé : celui de
   billing.py n'est appliqué par aucun code.
 */
@@ -88,7 +88,7 @@ const FAQ = [
   },
   {
     q: "Combien ça coûte ?",
-    a: "Sept jours d'essai gratuit, sans moyen de paiement à fournir. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses.",
+    a: "Trente jours d'essai gratuit, sans moyen de paiement à fournir. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses.",
   },
 ];
 
@@ -348,12 +348,12 @@ export default function Landing() {
         <div className="mx-auto grid max-w-6xl grid-cols-2 gap-6 px-4 py-8 text-center md:grid-cols-4">
           {/*
             Chaque tuile est vérifiable : réponse aux messages reçus tant que la
-            session est connectée, essai de 7 jours (saas/billing.py:14), guides
+            session est connectée, essai de 30 jours (saas/billing.py:14), guides
             métier publiés COMPTÉS dans content/secteurs.ts plutôt qu'écrits en
             dur, connexion par QR code (saas/wa.py:73-79). Ni délai de réponse
             mesuré, ni volume d'usage.
           */}
-          {[["24h/24", "Répond aux messages reçus"], ["7 jours", "D'essai gratuit"], [`${secteurs.length}`, "Guides métier publiés"], ["QR code", "Sur votre numéro actuel"]].map(([n, l], i) => (
+          {[["24h/24", "Répond aux messages reçus"], ["30 jours", "D'essai gratuit"], [`${secteurs.length}`, "Guides métier publiés"], ["QR code", "Sur votre numéro actuel"]].map(([n, l], i) => (
             <Reveal key={l} delai={i * 70}>
               <div className="font-display text-4xl text-brand">{n}</div>
               <div className="text-sm text-muted">{l}</div>
@@ -741,7 +741,7 @@ export default function Landing() {
           <h2 className="font-display text-4xl font-semibold">Prêt à répondre à chaque client ?</h2>
           {/* Pas de durée annoncée : rien ne la mesure, et « en quelques minutes »
               tombait sous la même règle que « Prêt en 5 minutes », retiré du hero. */}
-          <p className="mx-auto mt-3 max-w-xl text-cream/70">Créez votre assistant WhatsApp et jugez-le sur vos vraies conversations. Sept jours d&apos;essai gratuit.</p>
+          <p className="mx-auto mt-3 max-w-xl text-cream/70">Créez votre assistant WhatsApp et jugez-le sur vos vraies conversations. Trente jours d&apos;essai gratuit.</p>
           <div className="mt-8 flex justify-center">
             <Link href="/signup" className="btn text-base">Commencer maintenant</Link>
           </div>

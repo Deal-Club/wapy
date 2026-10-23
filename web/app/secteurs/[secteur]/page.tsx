@@ -258,7 +258,7 @@ export default function PageSecteur({ params }: { params: { secteur: string } })
           titre="Essayez sur vos vraies conversations"
           texte={
             <>
-              Sept jours d&apos;essai gratuit. Vous liez le compte WhatsApp que vous utilisez déjà
+              Trente jours d&apos;essai gratuit. Vous liez le compte WhatsApp que vous utilisez déjà
               en scannant un QR code, sans changer de numéro.
             </>
           }

@@ -157,7 +157,7 @@ export default function PageFaq() {
           titre="La réponse tient en un essai"
           texte={
             <>
-              Sept jours d&apos;essai gratuit, sur vos vraies conversations. Vous liez le compte
+              Trente jours d&apos;essai gratuit, sur vos vraies conversations. Vous liez le compte
               WhatsApp que vous utilisez déjà en scannant un QR code, sans changer de numéro.
             </>
           }

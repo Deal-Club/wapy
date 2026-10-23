@@ -1,6 +1,6 @@
 """Abonnement des établissements à Wapy (facturation opérateur via GeniusPay).
 
-- Essai gratuit de 7 jours à l'inscription (tout inclus) -> puis coupure si non payé.
+- Essai gratuit de 30 jours à l'inscription (tout inclus) -> puis coupure si non payé.
 - Plans à fonctionnalités + add-ons à la carte (le prix s'ajoute, le service se
   débloque). Les DROITS (entitlements) sont calculés côté serveur et contrôlés à
   chaque usage : on ne fait jamais confiance au client.
@@ -11,7 +11,7 @@ un seul compte marchand). Rien à voir avec un encaissement des clients finaux.
 import os
 
 PERIOD_DAYS = 30
-TRIAL_DAYS = 7
+TRIAL_DAYS = 30
 CURRENCY = "XOF"
 # Garde-fou : générations « Remplir avec l'IA » autorisées par mois et par établissement.
 AI_GENERATE_PER_MONTH = 3

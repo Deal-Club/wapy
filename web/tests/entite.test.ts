@@ -171,9 +171,9 @@ describe("plans", () => {
     }
   });
 
-  it("annonce l'essai gratuit de 7 jours de la plateforme", () => {
-    // saas/billing.py:14 : TRIAL_DAYS = 7.
-    expect(JOURS_ESSAI).toBe(7);
+  it("annonce l'essai gratuit de 30 jours de la plateforme", () => {
+    // saas/billing.py:14 : TRIAL_DAYS = 30.
+    expect(JOURS_ESSAI).toBe(30);
   });
 
   // --- Branche 1 : la grille est arrêtée, les montants sont publiés ----------
@@ -341,7 +341,7 @@ describe("page tarifs", () => {
   it("nomme les trois plans et annonce l'essai gratuit", () => {
     const texte = textePage(PageTarifs());
     for (const p of PLANS) expect(texte, `plan ${p.nom} absent de /tarifs`).toContain(p.nom);
-    expect(texte).toMatch(/sept jours/i);
+    expect(texte).toMatch(/trente jours/i);
   });
 
   it("publie le tarif d'entrée et explique ce qui est compté", () => {

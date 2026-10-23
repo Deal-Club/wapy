@@ -14,7 +14,7 @@ import type { QuestionReponse } from "./types";
  * hachés (`saas/app.py` via `tenant_id`, `saas/auth.py:20-28`), notes vocales
  * transcrites ou renvoyées à l'écrit (`saas/bot.py:214-228`,
  * `saas/transcribe.py`), enregistrement des demandes (`brain.py:61-70`), essai
- * de 7 jours et facturation en francs CFA (`saas/billing.py:14-15`), liste
+ * de 30 jours et facturation en francs CFA (`saas/billing.py:14-15`), liste
  * d'exclusion (`saas/config_repo.py:27-30`, `saas/bot.py:192-197`), chat du
  * site web (`saas/webchat.py`), justificatifs jamais validés d'office
  * (`brain.py:104-109`), groupes et diffusions ignorés (`saas/bot.py:42`),
@@ -67,7 +67,7 @@ export const FAQ_GLOBALE: QuestionReponse[] = [
   },
   {
     q: "Combien coûte Wapy ?",
-    r: "L'essai dure sept jours et n'engage à rien. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses. Les montants ne sont pas encore publiés sur ce site.",
+    r: "L'essai dure trente jours et n'engage à rien. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses. Les montants ne sont pas encore publiés sur ce site.",
   },
   {
     q: "Peut-on empêcher l'assistant de répondre à certains numéros ?",

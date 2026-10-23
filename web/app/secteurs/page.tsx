@@ -146,7 +146,7 @@ export default function IndexSecteurs() {
           texte={
             <>
               L&apos;assistant ne connait que ce que vous écrivez dans votre fiche : il
-              s&apos;adapte donc à tout métier, listé ici ou non. Sept jours d&apos;essai gratuit,
+              s&apos;adapte donc à tout métier, listé ici ou non. Trente jours d&apos;essai gratuit,
               sur vos vraies conversations.
             </>
           }

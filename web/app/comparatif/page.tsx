@@ -154,7 +154,7 @@ export default function IndexComparatifs() {
           titre="Comparer sur ses propres messages"
           texte={
             <>
-              Aucun tableau ne remplace un essai sur vos vraies conversations. Sept jours gratuits,
+              Aucun tableau ne remplace un essai sur vos vraies conversations. Trente jours gratuits,
               sur le compte WhatsApp que vous utilisez déjà.
             </>
           }

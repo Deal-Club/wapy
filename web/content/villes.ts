@@ -67,7 +67,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Le tarif est-il plus élevé à Cotonou qu'ailleurs ?",
-        r: "Non, le prix ne dépend pas de la ville. L'abonnement se choisit par formule, avec des options à ajouter selon vos besoins, et démarre par sept jours d'essai gratuit. Vous testez sur vos vraies conversations avant de vous engager.",
+        r: "Non, le prix ne dépend pas de la ville. L'abonnement se choisit par formule, avec des options à ajouter selon vos besoins, et démarre par trente jours d'essai gratuit. Vous testez sur vos vraies conversations avant de vous engager.",
       },
       {
         q: "Dois-je créer un nouveau numéro pour l'assistant ?",
@@ -899,7 +899,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Puis-je essayer avant de payer un abonnement ?",
-        r: "L'inscription ouvre sept jours d'essai gratuit, sur vos vraies conversations. Passé ce délai, vous choisissez une formule et les options qui vous servent. Le prix ne dépend pas de la ville où vous exercez.",
+        r: "L'inscription ouvre trente jours d'essai gratuit, sur vos vraies conversations. Passé ce délai, vous choisissez une formule et les options qui vous servent. Le prix ne dépend pas de la ville où vous exercez.",
       },
       {
         q: "Que devient une conversation quand j'y réponds moi-même depuis WhatsApp ?",

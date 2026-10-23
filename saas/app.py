@@ -332,13 +332,13 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         """Compte + établissement + essai gratuit. Commun au formulaire et à Google."""
         from saas import billing
         user, tenant = auth.signup(s, email, password, resto_nom)
-        # Essai gratuit de 7 jours (tout inclus) à l'inscription.
+        # Essai gratuit de 30 jours (tout inclus) à l'inscription.
         s.add(models.Subscription(
             tenant_id=tenant.id, plan="", addons=[], status="trial",
             current_period_end=datetime.utcnow() + timedelta(days=billing.TRIAL_DAYS),
         ))
         # L'essai tourne sur le modèle annoncé par TRIAL_ENT, et non sur le défaut
-        # de la colonne (le moins cher). Ces sept jours sont ceux qui décident de
+        # de la colonne (le moins cher). Ces trente jours sont ceux qui décident de
         # l'abonnement : les faire tourner sur le modèle le plus faible, c'est se
         # juger sur son plus mauvais jour. Le volume d'un essai est négligeable.
         tenant.wapy_model = billing.TRIAL_ENT["model"] or tenant.wapy_model

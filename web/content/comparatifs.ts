@@ -25,12 +25,12 @@ import { CONCURRENTS, type Concurrent } from "./concurrents";
  *    (`brain/brain.py:129-133`), escalade rare et cadrée (`brain.py:114-128`),
  *    conduite de la demande jusqu'à son enregistrement (`brain.py:51-65`),
  *    connexion par QR code au compte existant (`saas/wa.py:73-79`), essai de
- *    7 jours (`saas/billing.py:14`), facturation en francs CFA
+ *    30 jours (`saas/billing.py:14`), facturation en francs CFA
  *    (`saas/billing.py:15`), groupes et diffusions ignorés
  *    (`saas/bot.py:42`), chat web (`saas/webchat.py`).
  *
  * AUCUN prix de Wapy n'est affiché : les montants de `saas/billing.py` sont
- * provisoires et n'ont pas été validés commercialement. L'essai de 7 jours et
+ * provisoires et n'ont pas été validés commercialement. L'essai de 30 jours et
  * la facturation en francs CFA, eux, sont publiables.
  */
 export type Comparatif = {
@@ -65,7 +65,7 @@ const WAPY_FORTS =
 const WAPY_LIMITES =
   "Réponses en français uniquement, pas d'API officielle Meta donc pas d'envoi en nombre ni de campagne, n'encaisse pas les paiements des clients finaux";
 
-const WAPY_TARIF = "Abonnement mensuel en francs CFA, essai gratuit de 7 jours";
+const WAPY_TARIF = "Abonnement mensuel en francs CFA, essai gratuit de 30 jours";
 
 const THEMATIQUES: Comparatif[] = [
   {
@@ -206,7 +206,7 @@ const THEMATIQUES: Comparatif[] = [
         paragraphes: [
           "En quelle monnaie payez-vous ? Botnation AI publie ses tarifs en euros uniquement et Callbell facture par utilisateur et par mois, en euros. NéoBot publie 20 000 FCFA par mois pour sa formule Essential, directement en francs CFA, et annonce le paiement par Orange Money, MTN, Wave et Stripe. Wapy facture en francs CFA.",
           "Le prix affiché est-il le prix final ? Chez Botnation AI, le coût des messages facturés par Meta s'ajoute à l'abonnement, l'éditeur annonçant « deux coûts distincts ». Chez Callbell, le canal WhatsApp est facturé 50 EUR par mois en supplément de l'abonnement par utilisateur, la création de bots fait l'objet d'un module à 20 EUR par mois et les campagnes WhatsApp d'un module à 59 EUR par mois.",
-          "Pouvez-vous commencer seul ? Botnation AI propose une formule d'entrée gratuite pour créer et tester, Callbell un compte gratuit annoncé à 0 EUR par mois, NéoBot un essai de 14 jours sans carte bancaire avec inscription en libre-service. Chez LAfricaMobile, la page Pricing est un formulaire « Demandez un devis » et aucune formule en libre-service n'est annoncée pour WhatsApp. Wapy s'essaie 7 jours.",
+          "Pouvez-vous commencer seul ? Botnation AI propose une formule d'entrée gratuite pour créer et tester, Callbell un compte gratuit annoncé à 0 EUR par mois, NéoBot un essai de 14 jours sans carte bancaire avec inscription en libre-service. Chez LAfricaMobile, la page Pricing est un formulaire « Demandez un devis » et aucune formule en libre-service n'est annoncée pour WhatsApp. Wapy s'essaie 30 jours.",
           "Dans quelle langue vos clients écrivent-ils ? NéoBot annonce un assistant en français et en anglais, qui « comprend le pidgin camerounais ». Wapy ne répond qu'en français. Si une part de vos messages arrive en anglais ou en pidgin, c'est un critère décisif, et il ne joue pas en notre faveur.",
           "Combien de personnes répondent ? Callbell est pensé pour le travail à plusieurs agents sur les mêmes conversations, et sa facturation par utilisateur suit la taille de l'équipe. Wapy est construit autour d'un assistant qui répond seul, avec un tableau de bord depuis lequel vous reprenez la main quand il vous la passe.",
         ],
@@ -404,8 +404,8 @@ const THEMATIQUES: Comparatif[] = [
         id: "outils",
         titre: "Les cinq outils, et ce que chacun fait de mieux",
         paragraphes: [
-          "Wapy est un assistant qui répond seul sur le compte WhatsApp déjà utilisé par l'entreprise, à partir d'une fiche qu'elle remplit. Il mène les demandes jusqu'à leur enregistrement, prévient le responsable, répond aussi sur le chat du site web avec l'option prévue, et facture en francs CFA après sept jours d'essai. Ce qu'il ne fait pas est aussi net : français uniquement, pas d'API officielle Meta donc pas d'envoi en nombre, et aucun encaissement des paiements de vos clients.",
-          "NéoBot est l'outil le plus proche du nôtre, et sur plusieurs points il va plus loin. Son éditeur indique qu'il est « développé à Yaoundé » et affiche « Made in Cameroon ». Son assistant est annoncé en français et en anglais, et il « comprend le pidgin camerounais » : Wapy, lui, ne répond qu'en français. Le tarif de NéoBot est publié directement en francs CFA, 20 000 FCFA par mois, avec paiement annoncé par Orange Money, MTN, Wave et Stripe, et un essai de 14 jours sans carte bancaire, soit le double du nôtre. Sa formule publiée est plafonnée à 3 000 messages WhatsApp par mois et 1 agent IA actif, sa base de connaissance bornée à 3 fichiers PDF, et son support annoncé « par email ».",
+          "Wapy est un assistant qui répond seul sur le compte WhatsApp déjà utilisé par l'entreprise, à partir d'une fiche qu'elle remplit. Il mène les demandes jusqu'à leur enregistrement, prévient le responsable, répond aussi sur le chat du site web avec l'option prévue, et facture en francs CFA après trente jours d'essai. Ce qu'il ne fait pas est aussi net : français uniquement, pas d'API officielle Meta donc pas d'envoi en nombre, et aucun encaissement des paiements de vos clients.",
+          "NéoBot est l'outil le plus proche du nôtre, et sur plusieurs points il va plus loin. Son éditeur indique qu'il est « développé à Yaoundé » et affiche « Made in Cameroon ». Son assistant est annoncé en français et en anglais, et il « comprend le pidgin camerounais » : Wapy, lui, ne répond qu'en français. Le tarif de NéoBot est publié directement en francs CFA, 20 000 FCFA par mois, avec paiement annoncé par Orange Money, MTN, Wave et Stripe, et un essai de 14 jours sans carte bancaire. Sa formule publiée est plafonnée à 3 000 messages WhatsApp par mois et 1 agent IA actif, sa base de connaissance bornée à 3 fichiers PDF, et son support annoncé « par email ».",
           "Botnation AI est un éditeur français de chatbots no-code, avec une adresse à Paris et une ligne de support français publiées. Sa solution repose « sur l'API officielle WhatsApp Business » selon sa FAQ, il annonce des données « hébergées sur notre plateforme, sous juridiction française et européenne » et une conformité RGPD, une formule d'entrée gratuite pour créer et tester, et un chatbot déployable au-delà de WhatsApp, sur Messenger, Instagram et site web. Ses tarifs sont publiés en euros uniquement, et le coût des messages facturés par Meta s'ajoute à l'abonnement, l'éditeur annonçant « deux coûts distincts ».",
           "Callbell répond à un besoin que les autres fiches de ce comparatif ne documentent pas : plusieurs personnes qui répondent aux mêmes conversations. Il centralise WhatsApp Business, Messenger, Instagram Direct et Telegram dans une même boîte de réception, son site, son offre et ses tarifs sont entièrement en français, et l'éditeur se déclare « une entreprise SaaS fondée à Paris en 2019 ». Callbell annonce un compte gratuit pour démarrer, à 0 EUR par mois. La facturation Callbell se fait ensuite par utilisateur et par mois, en euros : le canal WhatsApp coûte 50 EUR par mois en supplément, la création de bots fait l'objet d'un module à 20 EUR par mois et les campagnes WhatsApp d'un module à 59 EUR par mois, avec un engagement minimum de 3 mois annoncé.",
           "LAfricaMobile est un opérateur de messagerie professionnelle, dont le siège social est publié à Dakar, Immeuble CFI, 11 Rue Vincens. Il annonce une assistance téléphonique sur un numéro sénégalais du lundi au dimanche de 08h à 23h (GMT), une certification ISO 27001, et une gamme qui dépasse largement WhatsApp : Push SMS, Pull SMS, USSD, Push Vocal, Airtime et paiement. Aucun tarif n'est publié, sa page Pricing étant un formulaire « Demandez un devis », et aucune formule en libre-service n'est annoncée pour WhatsApp.",
@@ -426,7 +426,7 @@ const THEMATIQUES: Comparatif[] = [
         titre: "Lequel choisir selon votre situation",
         paragraphes: [
           "Si vos clients écrivent en anglais ou en pidgin, NéoBot répond à un besoin que Wapy ne couvre pas. Si plusieurs personnes doivent traiter les mêmes conversations, Callbell est construit pour cela. Si vous avez besoin d'envois en nombre ou d'un engagement écrit sur l'hébergement en Europe, Botnation AI repose sur l'API officielle et publie cet engagement. Si votre besoin dépasse WhatsApp, avec du SMS, de l'USSD ou du vocal, LAfricaMobile couvre cette gamme.",
-          "Wapy vise un cas plus étroit : une entreprise d'Afrique francophone qui reçoit ses demandes en français sur WhatsApp, veut y répondre en permanence sans équipe technique, et veut que les commandes et les réservations soient enregistrées plutôt que dispersées dans un fil. Sept jours d'essai suffisent à savoir si c'est votre cas.",
+          "Wapy vise un cas plus étroit : une entreprise d'Afrique francophone qui reçoit ses demandes en français sur WhatsApp, veut y répondre en permanence sans équipe technique, et veut que les commandes et les réservations soient enregistrées plutôt que dispersées dans un fil. Trente jours d'essai suffisent à savoir si c'est votre cas.",
         ],
       },
     ],
@@ -480,7 +480,7 @@ const THEMATIQUES: Comparatif[] = [
       },
       {
         q: "Combien de temps peut-on tester avant de payer ?",
-        r: "NéoBot annonce 14 jours sans carte bancaire. Botnation AI propose une formule d'entrée gratuite pour créer et tester, Callbell un compte gratuit à 0 EUR par mois. Wapy propose 7 jours. Chez LAfricaMobile, les crédits offerts à l'inscription ne couvrent pas WhatsApp.",
+        r: "NéoBot annonce 14 jours sans carte bancaire. Botnation AI propose une formule d'entrée gratuite pour créer et tester, Callbell un compte gratuit à 0 EUR par mois. Wapy propose 30 jours. Chez LAfricaMobile, les crédits offerts à l'inscription ne couvrent pas WhatsApp.",
       },
       {
         q: "Ce comparatif est-il neutre ?",
@@ -517,15 +517,15 @@ const NUANCES: Record<string, Nuance> = {
     enBref:
       "NéoBot est un assistant IA WhatsApp développé à Yaoundé pour les PME africaines. Wapy vise le même besoin, avec un assistant qui répond depuis la fiche de l'établissement. Sur les langues, NéoBot va plus loin que nous.",
     avantages: [
-      // pointsForts[3] (langues), pointsForts[4] (essai 14 jours sans carte),
-      // pointsForts[1] (tarif publié en FCFA).
-      "Sur trois points au moins, NéoBot répond à des besoins que Wapy ne couvre pas. Son assistant est annoncé en français et en anglais, et il « comprend le pidgin camerounais » : si une partie de vos clients écrit ainsi, la question est réglée avant même de comparer le reste, puisque Wapy ne répond qu'en français. Son essai dure 14 jours sans carte bancaire, contre sept jours chez nous. Et le tarif d'entrée de NéoBot est publié directement en francs CFA, sans conversion, à 20 000 FCFA par mois.",
+      // pointsForts[3] (langues), pointsForts[1] (tarif publié en FCFA).
+      // L'essai de 14 jours n'en est plus un : le nôtre dure trente jours.
+      "Sur deux points au moins, NéoBot répond à des besoins que Wapy ne couvre pas. Son assistant est annoncé en français et en anglais, et il « comprend le pidgin camerounais » : si une partie de vos clients écrit ainsi, la question est réglée avant même de comparer le reste, puisque Wapy ne répond qu'en français. Et le tarif d'entrée de NéoBot est publié directement en francs CFA, sans conversion, à 20 000 FCFA par mois.",
       // pointsForts[0] (éditeur camerounais), pointsForts[2] (moyens de paiement),
       // pointsForts[4] (inscription en libre-service).
       "L'éditeur est camerounais et l'assume : « NéoBot est développé à Yaoundé », et le pied de page de sa page comparative porte la mention « Made in Cameroon ». Le paiement est annoncé par Orange Money, MTN, Wave et Stripe, et l'inscription se fait en libre-service depuis le site. Pour une PME d'Afrique centrale, ce sont des arguments concrets, pas des slogans.",
     ],
     contrepartie:
-      "De notre côté, Wapy répond en français uniquement, y compris à un message écrit dans une autre langue, et son essai dure sept jours. Il se connecte au compte WhatsApp que vous utilisez déjà en scannant un QR code, répond depuis la fiche que vous remplissez, mène réservations et commandes jusqu'à leur enregistrement avant de vous notifier, et répond aussi sur le chat de votre site web avec l'option prévue à cet effet. Il n'encaisse pas les paiements de vos clients et n'envoie ni campagne ni message en nombre.",
+      "De notre côté, Wapy répond en français uniquement, y compris à un message écrit dans une autre langue, et son essai dure trente jours. Il se connecte au compte WhatsApp que vous utilisez déjà en scannant un QR code, répond depuis la fiche que vous remplissez, mène réservations et commandes jusqu'à leur enregistrement avant de vous notifier, et répond aussi sur le chat de votre site web avec l'option prévue à cet effet. Il n'encaisse pas les paiements de vos clients et n'envoie ni campagne ni message en nombre.",
     trancher:
       "La langue tranche presque seule. Si vos clients vous écrivent en anglais ou en pidgin, prenez NéoBot : Wapy ne saura pas leur répondre. Si vos conversations sont en français, comparez plutôt les bornes de la formule, l'ergonomie de la fiche et ce que chacun sait conclure sans vous.",
     faq: [
@@ -535,7 +535,7 @@ const NUANCES: Record<string, Nuance> = {
       },
       {
         q: "Lequel se teste le plus longtemps gratuitement ?",
-        r: "NéoBot. Il annonce 14 jours d'essai sans carte bancaire, avec inscription en libre-service depuis son site. Wapy propose sept jours. Dans les deux cas, l'essai ne vaut que s'il se fait sur vos vraies conversations et non sur un scénario de démonstration.",
+        r: "NéoBot. Il annonce 14 jours d'essai sans carte bancaire, avec inscription en libre-service depuis son site. Wapy propose trente jours. Dans les deux cas, l'essai ne vaut que s'il se fait sur vos vraies conversations et non sur un scénario de démonstration.",
       },
       {
         q: "Peut-on payer en francs CFA chez l'un comme chez l'autre ?",
@@ -585,7 +585,7 @@ const NUANCES: Record<string, Nuance> = {
       },
       {
         q: "Quelle différence de coût entre les deux ?",
-        r: "Botnation AI publie ses tarifs en euros uniquement : gratuit pour créer et tester, puis à partir de 39 EUR par mois, hors messages facturés par Meta, l'éditeur annonçant « deux coûts distincts ». Wapy facture un abonnement mensuel en francs CFA, après sept jours d'essai.",
+        r: "Botnation AI publie ses tarifs en euros uniquement : gratuit pour créer et tester, puis à partir de 39 EUR par mois, hors messages facturés par Meta, l'éditeur annonçant « deux coûts distincts ». Wapy facture un abonnement mensuel en francs CFA, après trente jours d'essai.",
       },
       {
         q: "Peut-on répondre ailleurs que sur WhatsApp ?",
@@ -593,7 +593,7 @@ const NUANCES: Record<string, Nuance> = {
       },
       {
         q: "Peut-on tester sans payer chez l'un et chez l'autre ?",
-        r: "Oui. Botnation AI propose une formule d'entrée gratuite pour créer et tester avant tout abonnement. Wapy propose sept jours d'essai. Dans les deux cas, jugez sur vos conversations réelles plutôt que sur une comparaison de fiches produit.",
+        r: "Oui. Botnation AI propose une formule d'entrée gratuite pour créer et tester avant tout abonnement. Wapy propose trente jours d'essai. Dans les deux cas, jugez sur vos conversations réelles plutôt que sur une comparaison de fiches produit.",
       },
       {
         q: "En quelle langue chacun répond-il ?",
@@ -637,7 +637,7 @@ const NUANCES: Record<string, Nuance> = {
       },
       {
         q: "Peut-on démarrer gratuitement chez l'un et chez l'autre ?",
-        r: "Callbell annonce un compte gratuit à 0 EUR par mois pour démarrer. Wapy propose sept jours d'essai. Les deux se jugent sur vos vraies conversations, et sur le temps que vous passez réellement à répondre chaque jour.",
+        r: "Callbell annonce un compte gratuit à 0 EUR par mois pour démarrer. Wapy propose trente jours d'essai. Les deux se jugent sur vos vraies conversations, et sur le temps que vous passez réellement à répondre chaque jour.",
       },
     ],
   },
@@ -652,17 +652,17 @@ const NUANCES: Record<string, Nuance> = {
       "Sa gamme dépasse largement WhatsApp : Push SMS, Pull SMS, USSD, Push Vocal, Airtime et paiement, avec un site et un parcours de devis en français. Sa page WhatsApp propose d'« intégrer WhatsApp Business Platform pour automatiser les conversations, envoyer des notifications, recueillir des réponses et gérer vos relations client à grande échelle ». Si votre besoin est d'atteindre beaucoup de monde, c'est de ce côté qu'il faut regarder.",
     ],
     contrepartie:
-      "Wapy n'envoie pas de notifications en nombre : il répond aux messages reçus, un par un, depuis la fiche de l'établissement, et ignore les groupes comme les diffusions. Il ne propose ni SMS, ni USSD, ni vocal, ne publie pas de certification ISO 27001 et n'annonce pas d'assistance téléphonique. En échange, tout se fait depuis le site : compte créé en ligne, fiche remplie dans le tableau de bord, compte WhatsApp connecté en scannant un QR code, sept jours d'essai.",
+      "Wapy n'envoie pas de notifications en nombre : il répond aux messages reçus, un par un, depuis la fiche de l'établissement, et ignore les groupes comme les diffusions. Il ne propose ni SMS, ni USSD, ni vocal, ne publie pas de certification ISO 27001 et n'annonce pas d'assistance téléphonique. En échange, tout se fait depuis le site : compte créé en ligne, fiche remplie dans le tableau de bord, compte WhatsApp connecté en scannant un QR code, trente jours d'essai.",
     trancher:
       "Le partage est net. Pour émettre vers beaucoup de monde, sur plusieurs canaux, avec un interlocuteur au téléphone, LAfricaMobile couvre un terrain que nous ne couvrons pas. Pour répondre aux messages qui arrivent, sans passer par un conseiller ni attendre un devis, Wapy s'ouvre le jour même.",
     faq: [
       {
         q: "LAfricaMobile convient-il mieux que Wapy dans certains cas ?",
-        r: "Oui. Si vous avez besoin de SMS, d'USSD, de vocal ou d'Airtime en plus de WhatsApp, il couvre cette gamme et Wapy non. Il publie aussi une assistance téléphonique sénégalaise annoncée de 08h à 23h (GMT), sept jours sur sept, et une certification ISO 27001.",
+        r: "Oui. Si vous avez besoin de SMS, d'USSD, de vocal ou d'Airtime en plus de WhatsApp, il couvre cette gamme et Wapy non. Il publie aussi une assistance téléphonique sénégalaise annoncée de 08h à 23h (GMT), trente jours sur sept, et une certification ISO 27001.",
       },
       {
         q: "Combien coûte LAfricaMobile ?",
-        r: "L'éditeur ne publie aucun tarif : sa page Pricing est un formulaire « Demandez un devis », et aucune formule en libre-service n'est annoncée pour WhatsApp. Il faut donc passer par un conseiller pour connaître le prix. Wapy s'ouvre depuis le site, avec sept jours d'essai.",
+        r: "L'éditeur ne publie aucun tarif : sa page Pricing est un formulaire « Demandez un devis », et aucune formule en libre-service n'est annoncée pour WhatsApp. Il faut donc passer par un conseiller pour connaître le prix. Wapy s'ouvre depuis le site, avec trente jours d'essai.",
       },
       {
         q: "Les crédits offerts à l'inscription couvrent-ils WhatsApp ?",
@@ -737,7 +737,7 @@ function pageVs(c: Concurrent): Comparatif {
         titre: "Comment trancher",
         paragraphes: [
           n.trancher,
-          "Un restaurant ou une boutique qui reçoit ses commandes sur WhatsApp n'a pas les mêmes besoins qu'un service client à plusieurs agents : dans le premier cas, l'essentiel est qu'une réponse parte tout de suite et que la commande soit enregistrée quelque part. C'est le terrain de Wapy, et sept jours d'essai suffisent à vérifier si c'est le vôtre.",
+          "Un restaurant ou une boutique qui reçoit ses commandes sur WhatsApp n'a pas les mêmes besoins qu'un service client à plusieurs agents : dans le premier cas, l'essentiel est qu'une réponse parte tout de suite et que la commande soit enregistrée quelque part. C'est le terrain de Wapy, et trente jours d'essai suffisent à vérifier si c'est le vôtre.",
         ],
       },
     ],

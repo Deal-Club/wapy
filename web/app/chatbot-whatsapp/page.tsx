@@ -147,7 +147,7 @@ export default function IndexPays() {
             <>
               L&apos;assistant répond aux messages du compte WhatsApp que vous connectez, où que
               vous soyez. Les guides ci-dessus détaillent {pays.length} pays, la liste
-              s&apos;allongera. Sept jours d&apos;essai gratuit, sur vos vraies conversations.
+              s&apos;allongera. Trente jours d&apos;essai gratuit, sur vos vraies conversations.
             </>
           }
         >

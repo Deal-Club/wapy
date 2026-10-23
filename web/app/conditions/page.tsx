@@ -60,7 +60,7 @@ export default function Conditions() {
 
           <h2>3. Essai, abonnement et facturation</h2>
           <ul>
-            <li>Un essai gratuit de sept jours est proposé à l'inscription, sans moyen de paiement requis.</li>
+            <li>Un essai gratuit de trente jours est proposé à l'inscription, sans moyen de paiement requis.</li>
             <li>À l'issue de l'essai, l'accès nécessite un abonnement mensuel, facturé en francs CFA, selon le plan choisi.</li>
             <li>Les paiements sont traités par notre prestataire de paiement. Le défaut de paiement suspend l'accès au service.</li>
             <li>Vous pouvez arrêter votre abonnement à tout moment ; il prend fin à l'échéance de la période en cours.</li>

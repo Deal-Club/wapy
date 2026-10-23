@@ -62,7 +62,7 @@ export type Option = {
 };
 
 /** Durée de l'essai gratuit, en jours (`saas/billing.py:14`, TRIAL_DAYS). */
-export const JOURS_ESSAI = 7;
+export const JOURS_ESSAI = 30;
 
 export const PLANS: Plan[] = [
   {

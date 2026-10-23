@@ -150,6 +150,22 @@ def rediger(kind: str, user, tenant, public: str) -> tuple[str, str, str, list[s
              "Dites-nous simplement ce qui vous bloque.", reponse],
             aide_label, aide_url,
         )
+    if kind == "rouvert":
+        verifie = auth.est_verifie(user)
+        lien = (ok_label, ok_url) if verifie else (
+            "Confirmer mon adresse",
+            f"{public}/auth/verifier?token={auth.sign_verification('etablissement', user.id, user.email)}",
+        )
+        return (
+            "Wapy : votre essai est rouvert pour 30 jours",
+            "Votre assistant est de nouveau actif, 30 jours offerts",
+            f"Vous aviez ouvert un compte pour « {nom} », et l'essai s'est arrêté avant que vous ayez pu "
+            "voir l'assistant travailler. Nous l'avons rouvert, gratuitement et sans carte bancaire.",
+            ["Si la configuration ou la connexion de WhatsApp vous a bloqué, c'était à nous de vous aider : "
+             "notre équipe peut tout faire avec vous, par message ou par appel de quinze minutes.",
+             reponse],
+            *lien,
+        )
     # session
     return (
         "Wapy : votre WhatsApp est déconnecté",
@@ -160,6 +176,11 @@ def rediger(kind: str, user, tenant, public: str) -> tuple[str, str, str, list[s
          "Si la déconnexion revient, écrivez-nous : nous chercherons la cause avec vous."],
         "Reconnecter mon WhatsApp", ok_url,
     )
+
+
+def _texte(titre, intro, lignes, label, url) -> str:
+    corps = "\n".join(lignes)
+    return f"{titre}\n\n{intro}\n\n{corps}\n\n{label} : {url}\n\nL'équipe Wapy"
 
 
 def _deja(s, user_id: int, kind: str) -> list:
@@ -230,3 +251,61 @@ def _prevenir_equipe(kind: str, tenant, user) -> None:
         )
     except Exception:
         logger.exception("Telegram : relance non signalée")
+
+
+# --- Essai : prolongation et réouverture (opérations ponctuelles) -------------
+
+def etendre_essais(session_factory, jours: int, now: datetime | None = None) -> list[int]:
+    """Aligne les essais en cours sur la durée annoncée : fin = inscription + `jours`,
+    jamais raccourcie. Renvoie les établissements touchés."""
+    now = now or datetime.utcnow()
+    touches = []
+    s = session_factory()
+    try:
+        for sub in s.query(models.Subscription).filter_by(status="trial").all():
+            tenant = s.get(models.Tenant, sub.tenant_id)
+            debut = tenant.created_at if tenant and tenant.created_at else now
+            fin = debut + timedelta(days=jours)
+            if not sub.current_period_end or sub.current_period_end < fin:
+                sub.current_period_end = fin
+                touches.append(sub.tenant_id)
+        s.commit()
+    finally:
+        s.close()
+    return touches
+
+
+def rouvrir_essais(session_factory, user_ids: list[int], jours: int, now: datetime | None = None,
+                   envoyer=None, public: str | None = None) -> list[int]:
+    """Rouvre l'essai de comptes expirés pour `jours` jours à partir de maintenant et
+    leur écrit une fois. Ignore un compte dont l'essai court déjà ou qui a payé."""
+    from saas import billing
+
+    now = now or datetime.utcnow()
+    envoyer = envoyer or notify.send_email
+    public = public or os.environ.get("PUBLIC_URL", "https://wapy.pro")
+    rouverts = []
+    s = session_factory()
+    try:
+        for uid in user_ids:
+            user = s.get(models.User, uid)
+            tenant = s.get(models.Tenant, user.tenant_id) if user else None
+            sub = s.query(models.Subscription).filter_by(tenant_id=tenant.id).first() if tenant else None
+            if not sub or sub.status != "expired" or _deja(s, uid, "rouvert"):
+                continue
+            objet, titre, intro, lignes, label, url = rediger("rouvert", user, tenant, public)
+            texte = _texte(titre, intro, lignes, label, url)
+            html = notify.render_email(titre, intro, lignes, label, url)
+            if not envoyer(user.email, objet, texte, html=html):
+                continue
+            sub.status = "trial"
+            sub.current_period_end = now + timedelta(days=jours)
+            tenant.status = "active"
+            tenant.wapy_model = billing.TRIAL_ENT["model"] or tenant.wapy_model
+            s.add(models.Relance(user_id=uid, kind="rouvert", created_at=now))
+            s.commit()
+            rouverts.append(uid)
+            logger.info("Essai rouvert pour le compte #%s", uid)
+    finally:
+        s.close()
+    return rouverts

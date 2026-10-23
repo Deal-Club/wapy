@@ -150,7 +150,7 @@ export default function Article({ params }: { params: { slug: string } }) {
 
         <BlocFinal
           titre="Prêt à ne plus rater un client ?"
-          texte="Créez votre assistant WhatsApp sans code. Sept jours d'essai gratuit, sur le numéro que vous utilisez déjà."
+          texte="Créez votre assistant WhatsApp sans code. Trente jours d'essai gratuit, sur le numéro que vous utilisez déjà."
         >
           <Link href="/signup" className="btn text-base">
             Commencer maintenant

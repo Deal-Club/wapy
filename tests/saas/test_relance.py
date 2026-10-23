@@ -142,3 +142,47 @@ def test_sans_smtp_rien_ne_part(sf, monkeypatch):
     monkeypatch.delenv("SMTP_HOST")
     _compte(sf, age=timedelta(hours=4))
     assert relance.cycle(sf, MIDI, Boite()) == 0
+
+
+def _abonnement(sf, tid, statut, fin):
+    s = sf()
+    s.add(models.Subscription(tenant_id=tid, plan="", addons=[], status=statut, current_period_end=fin))
+    t = s.get(models.Tenant, tid)
+    if statut == "expired":
+        t.status = "suspended"
+    s.commit()
+    s.close()
+
+
+def test_essai_en_cours_est_aligne_sur_la_duree_annoncee_sans_etre_raccourci(sf):
+    uid, tid = _compte(sf, age=timedelta(days=3))
+    s = sf()
+    s.get(models.Tenant, tid).created_at = MIDI - timedelta(days=3)
+    s.commit(); s.close()
+    _abonnement(sf, tid, "trial", MIDI + timedelta(days=4))
+    assert relance.etendre_essais(sf, 30, MIDI) == [tid]
+    s = sf()
+    fin = s.query(models.Subscription).filter_by(tenant_id=tid).one().current_period_end
+    s.close()
+    assert fin == MIDI - timedelta(days=3) + timedelta(days=30)
+    assert relance.etendre_essais(sf, 7, MIDI) == []  # jamais raccourci
+
+
+def test_essai_expire_est_rouvert_une_fois_et_le_compte_prevenu(sf):
+    uid, tid = _compte(sf, age=timedelta(days=20))
+    _abonnement(sf, tid, "expired", MIDI - timedelta(days=5))
+    boite = Boite()
+    assert relance.rouvrir_essais(sf, [uid], 30, MIDI, boite) == [uid]
+    assert "rouvert" in boite.envoyes[0][1]
+    s = sf()
+    sub = s.query(models.Subscription).filter_by(tenant_id=tid).one()
+    assert sub.status == "trial" and sub.current_period_end == MIDI + timedelta(days=30)
+    assert s.get(models.Tenant, tid).status == "active"
+    s.close()
+    assert relance.rouvrir_essais(sf, [uid], 30, MIDI, boite) == []
+
+
+def test_reouverture_ignore_un_compte_qui_paie(sf):
+    uid, tid = _compte(sf)
+    _abonnement(sf, tid, "active", MIDI + timedelta(days=10))
+    assert relance.rouvrir_essais(sf, [uid], 30, MIDI, Boite()) == []

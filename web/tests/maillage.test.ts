@@ -234,7 +234,7 @@ describe("contenu des comparatifs", () => {
     }
     // Une durée, une quantité ou une devise sans chiffre ne sont pas des prix.
     for (const exemple of [
-      "sept jours d'essai gratuit",
+      "trente jours d'essai gratuit",
       "facturation en francs CFA",
       "3 000 messages WhatsApp par mois",
       "engagement minimum de 3 mois",

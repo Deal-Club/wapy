@@ -36,11 +36,11 @@ const PUBLIE_LE = "2026-08-11";
 const MODIFIE_LE = "2026-08-11";
 
 const URL_PAGE = `${SITE_URL}/tarifs`;
-const TITRE = "Tarifs de Wapy : trois plans, sept jours d'essai";
+const TITRE = "Tarifs de Wapy : trois plans, trente jours d'essai";
 // 155 caractères maximum : au-delà, Google tronque et choisit lui-même où.
 // `tests/metadonnees.test.ts` mesure la description réellement exportée.
 const DESCRIPTION =
-  "Les trois plans de l'assistant WhatsApp Wapy, ce que chacun contient et les limites appliquées, après sept jours d'essai et en francs CFA.";
+  "Les trois plans de l'assistant WhatsApp Wapy, ce que chacun contient et les limites appliquées, après trente jours d'essai et en francs CFA.";
 
 /** Identifiants d'ancrage posés par les sections, repris tels quels par le sommaire. */
 const ID_ESSAI = "essai";
@@ -153,13 +153,13 @@ export default function PageTarifs() {
 
           <h1 className="mt-4 font-display text-[2.1rem] font-bold leading-[1.1] md:text-[2.9rem]">
             Tarifs de Wapy : trois plans,{" "}
-            <span className="text-brand">sept jours d&apos;essai</span>
+            <span className="text-brand">trente jours d&apos;essai</span>
           </h1>
 
           {/* Le sommaire du nouveau gabarit vit plus bas, en variante « barre » :
               celui que portait l'ancienne page ferait doublon ici. */}
           <EnBref>
-            Wapy se règle par abonnement mensuel, facturé en francs CFA, après sept jours d&apos;essai
+            Wapy se règle par abonnement mensuel, facturé en francs CFA, après trente jours d&apos;essai
             gratuit. Trois plans se distinguent par le volume de conversations inclus et par les
             fonctions ouvertes, à partir de 9 900 FCFA par mois.
           </EnBref>
@@ -207,7 +207,7 @@ export default function PageTarifs() {
                 depuis le tableau de bord.
               </p>
               <p className="mt-4 leading-relaxed text-muted">
-                Un essai ne vaut que sur vos vraies conversations. Sept jours suffisent à voir ce
+                Un essai ne vaut que sur vos vraies conversations. Trente jours suffisent à voir ce
                 que l&apos;assistant répond à vos clients habituels, et surtout à repérer ce qui
                 manque dans votre fiche, puisque c&apos;est elle qui décide de ses réponses.
               </p>
@@ -347,7 +347,7 @@ export default function PageTarifs() {
           titre="Essayez avant de choisir un plan"
           texte={
             <>
-              Sept jours d&apos;essai gratuit, toutes fonctions ouvertes. Vous liez le compte
+              Trente jours d&apos;essai gratuit, toutes fonctions ouvertes. Vous liez le compte
               WhatsApp que vous utilisez déjà en scannant un QR code, sans changer de numéro.
             </>
           }
