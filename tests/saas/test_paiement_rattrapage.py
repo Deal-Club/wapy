@@ -316,8 +316,7 @@ def test_rattrapage_ligne_sans_identifiant(sf):
 
 # --- Échec fermé, erreurs, limite ------------------------------------------------
 
-@pytest.mark.parametrize("reglage", ["cle_absente", "secret_absent", "cle_live_en_sandbox"])
-def test_rattrapage_lomi_non_configure_rend_zero_sans_appel(monkeypatch, journal, reglage):
+def _non_configure(monkeypatch, reglage):
     if reglage == "cle_absente":
         monkeypatch.delenv("LOMI_SECRET_KEY")
     elif reglage == "secret_absent":
@@ -325,12 +324,42 @@ def test_rattrapage_lomi_non_configure_rend_zero_sans_appel(monkeypatch, journal
     else:
         monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
 
-    def usine():
-        raise AssertionError("aucun accès à la base attendu")
 
+@pytest.mark.parametrize("reglage", ["cle_absente", "secret_absent", "cle_live_en_sandbox"])
+def test_rattrapage_lomi_non_configure_rend_zero_sans_appel(sf, monkeypatch, journal, alertes, reglage):
+    # I3 : la base est consultée (des paiements lomi attendent-ils ?), lomi jamais.
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, provider="geniuspay")
+    _paiement(s, t, status="completed")
+    _non_configure(monkeypatch, reglage)
     lire = _Lecteur(AssertionError("aucune relecture attendue"))
-    assert paiement.rattraper(usine, now=MAINTENANT, lecteur=lire) == VIDE
-    assert lire.appels == [] and journal == []
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    assert lire.appels == [] and journal == [] and alertes == []
+
+
+@pytest.mark.parametrize("reglage", ["cle_absente", "secret_absent", "cle_live_en_sandbox"])
+def test_rattrapage_cles_absentes_avec_paiements_lomi_en_attente_alerte_une_fois_par_jour(
+        sf, monkeypatch, journal, alertes, reglage):
+    s = sf()
+    t = _etablissement(s)
+    for _ in range(2):
+        _paiement(s, t)
+    _non_configure(monkeypatch, reglage)
+    lire = _Lecteur(AssertionError("aucune relecture attendue"))
+    for minutes in (0, 2, 30):
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes), lecteur=lire) == VIDE
+    assert lire.appels == []
+    assert len(alertes) == 1 and "2 paiement(s) lomi en attente" in alertes[0]
+    erreurs = [ligne for ligne in journal if ligne.startswith("ERROR") and "lomi" in ligne]
+    assert len(erreurs) == 1  # au plus une fois par heure
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=61), lecteur=lire)
+    assert len([ligne for ligne in journal if ligne.startswith("ERROR") and "lomi" in ligne]) == 2
+    assert len(alertes) == 1
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1), lecteur=lire)
+    assert len(alertes) == 2
+    for texte in alertes + journal:
+        assert CLE not in texte and WHSEC not in texte
 
 
 def test_rattrapage_survit_a_une_lecture_en_erreur(sf, alertes, journal):
@@ -679,7 +708,7 @@ def test_budget_de_temps_reporte_le_reste_au_cycle_suivant(sf, journal):
 IMPOSSIBLE = "rattrapage lomi impossible"  # marqueur de l'alerte d'erreurs persistantes
 
 
-def test_erreurs_persistantes_alertent_apres_24h_une_fois_par_jour(sf, alertes, journal):
+def test_erreurs_persistantes_alertent_une_fois_par_jour_quel_que_soit_l_age(sf, alertes, journal):
     s = sf()
     t = _etablissement(s)
     vieille = _paiement(s, t, age=timedelta(hours=25))
@@ -696,14 +725,15 @@ def test_erreurs_persistantes_alertent_apres_24h_une_fois_par_jour(sf, alertes, 
     assert [a for a in alertes if IMPOSSIBLE in a] == []
     assert cycle(120) == dict(VIDE, erreurs=3)  # troisième erreur de suite
     impossibles = [a for a in alertes if IMPOSSIBLE in a]
-    assert len(impossibles) == 2  # les deux lignes de plus de 24 h, pas la jeune
+    assert len(impossibles) == 3  # I1 : la jeune aussi, l'âge n'est plus exigé
     assert any(f"n°{vieille.id}" in a and "HTTP 404" in a for a in impossibles)
     assert any(f"n°{secrete.id}" in a and "RuntimeError" in a for a in impossibles)
+    assert any(f"n°{jeune.id}" in a for a in impossibles)
     cycle(180)
     cycle(600)
-    assert len([a for a in alertes if IMPOSSIBLE in a]) == 2  # une fois par jour
-    cycle(24 * 60)  # le lendemain, de nouveau (la jeune, désormais vieille, s'y ajoute)
-    for p in (vieille, secrete):
+    assert len([a for a in alertes if IMPOSSIBLE in a]) == 3  # une fois par jour
+    cycle(24 * 60)  # le lendemain, de nouveau
+    for p in (vieille, secrete, jeune):
         assert len([a for a in alertes if IMPOSSIBLE in a and f"n°{p.id} (" in a]) == 2
     for texte in alertes + journal:
         assert CLE not in texte and WHSEC not in texte
@@ -1079,3 +1109,33 @@ def test_echec_lu_sur_la_transaction_ferme_la_ligne(sf, statut):
     p = _paiement(s, t, age=timedelta(minutes=30))
     assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut=statut))) == dict(VIDE, fermes=1)
     assert _en_base(sf, p)[0] == statut
+
+
+# --- Signaux contradictoires : succès signé puis ligne fermée (I1) -----------------
+
+@pytest.mark.parametrize("cas", ["transaction_failed", "transaction_expired", "pending_24h", "session_expiree"])
+def test_ligne_fermee_apres_un_succes_signe_alerte_signaux_contradictoires(sf, alertes, cas):
+    s = sf()
+    t = _etablissement(s)
+    age = timedelta(hours=25) if cas == "pending_24h" else timedelta(hours=3)
+    p = _paiement(s, t, age=age)
+    paiement._SUCCES_SIGNALES.add(p.id)
+    lecture = {"transaction_failed": _lecture(p, statut="failed"),
+               "transaction_expired": _lecture(p, statut="expired"),
+               "pending_24h": _lecture(p, statut="pending"),
+               "session_expiree": _session_seule("expired")}[cas]
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(lecture)) == dict(VIDE, fermes=1)
+    contradictoires = [a for a in alertes if "signaux contradictoires" in a]
+    assert len(contradictoires) == 1 and f"n°{p.id}" in contradictoires[0]
+    assert "peut-être payé" in contradictoires[0]
+    # Ligne fermée : plus jamais relue, plus d'alerte.
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=2), lecteur=_Lecteur(lecture))
+    assert len([a for a in alertes if "signaux contradictoires" in a]) == 1
+
+
+def test_ligne_fermee_sans_succes_signe_ne_signale_rien(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut="failed"))) == dict(VIDE, fermes=1)
+    assert alertes == []

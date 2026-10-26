@@ -1469,6 +1469,11 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             f"{fin}"
         )
 
+    def _ids_lomi(ids: dict) -> str:
+        """Identifiants d'un événement pour une alerte (jamais de secret ni de corps)."""
+        return (f"Événement : {_e(ids['event'])} ({_e(ids['event_id'])})\n"
+                f"Session : {_e(ids['session_id'])} · transaction : {_e(ids['tx_id'])}")
+
     def _alerte_lomi(titre: str, ids: dict) -> None:
         """Alerte immédiate : rien n'est validé dans ces cas-là, rien à attendre."""
         from saas import paiement
@@ -1483,11 +1488,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         # 1) Échec fermé : sans clé ni secret, rien n'est traité.
         secret = lomi.webhook_secret()
         if not lomi.configure() or not secret:
-            logger.error("Webhook lomi refusé : facturation lomi non configurée (clé, secret ou mode)")
+            # Journal borné (une fois par heure) : lomi rejoue jusqu'à correction du .env.
+            paiement.journaliser_au_plus("webhook_lomi_503", 3600, logging.ERROR,
+                                         "Webhook lomi refusé : facturation lomi non configurée "
+                                         "(clé, secret ou mode)")
             raise HTTPException(status_code=503, detail="Paiement lomi non configuré")
         # 2) Signature du corps brut (temps constant), puis fraîcheur.
         if not lomi.verifier_signature(secret, raw, signature):
-            logger.warning("Webhook lomi refusé : signature invalide")
+            paiement.journaliser_au_plus("webhook_lomi_signature", 60, logging.WARNING,
+                                         "Webhook lomi refusé : signature invalide")
             raise HTTPException(status_code=400, detail="Invalid signature")
         if not lomi.recent(horodatage):
             logger.warning("Webhook lomi refusé : horodatage absent ou périmé")
@@ -1551,7 +1560,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         elif evenement == "PAYMENT_SUCCEEDED":
             if pay.status in paiement.TRANCHES:
                 issue = "deja_traite"  # ligne déjà tranchée : ni relecture ni nouvelle application
-                if ids["tx_id"] and pay.provider_tx_id and ids["tx_id"] != pay.provider_tx_id:
+                # Seule une transaction CERTAINE du corps signé, différente de celle
+                # de la ligne, signale un double débit (M2).
+                if ids["tx_certain"] and pay.provider_tx_id and ids["tx_id"] != pay.provider_tx_id:
                     logger.warning("Webhook lomi : paiement %s déjà traité, autre transaction signalée", ident)
                     paiement.alerter_apres_commit(s, _texte_lomi(
                         "Paiement lomi : double débit possible", ids,
@@ -1559,6 +1570,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                                 f"{_e(pay.provider_tx_id)} ; lomi en signale une autre.\n"),
                         fin="Vérifier dans le tableau de bord lomi et rembourser si besoin."))
             else:
+                paiement._SUCCES_SIGNALES.add(ident)  # le rattrapage saura qu'un succès est annoncé
                 # 5) Jamais de confiance à la notification : relecture chez lomi de la
                 # TRANSACTION, seule preuve d'encaissement (I2). Celle du corps signé si
                 # elle est certaine, sinon celle de la ligne ; à défaut la session, lue
@@ -1573,8 +1585,10 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 try:
                     lecture = lomi.lire_paiement_verifie(session_id=sess, tx_id=tx)
                 except lomi.LomiError as e:
-                    # Événement non enregistré : lomi rejouera.
+                    # Événement non enregistré : lomi rejouera. Le client a peut-être payé :
+                    # l'opérateur est prévenu tout de suite (I1), une fois par jour.
                     logger.error("Webhook lomi : relecture du paiement %s impossible (%s)", ident, e)
+                    paiement.signaler_non_conclu(ident, "relecture chez lomi impossible", _ids_lomi(ids))
                     raise HTTPException(status_code=500, detail="Relecture du paiement impossible")
                 # Écritures différées jusqu'au commit : un conflit d'unicité y est traité.
                 # Transaction du corps signé : notée seulement si la relecture conforme
@@ -1587,8 +1601,18 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                     # événement noté ici pourrait aussi faire échouer, par unicité, le
                     # commit de la livraison qui active. lomi rejouera.
                     s.rollback()
-                    paiement.envoyer_alertes(s)  # seules les alertes hors transaction subsistent
+                    envoyees = paiement.envoyer_alertes(s)  # seules les alertes hors transaction subsistent
                     logger.warning("Webhook lomi : paiement %s, issue %s : à rejouer", ident, issue)
+                    statut_lu = lecture.get("statut") if isinstance(lecture, dict) else None
+                    if issue == "indetermine" or (issue == "attente" and statut_lu != "pending"):
+                        # Succès signé non conclu (I1) : alerte immédiate, une fois par jour.
+                        # Une alerte « relecture incomplète » vient de partir : elle en tient lieu.
+                        if envoyees:
+                            paiement.noter_non_conclu(ident)
+                        else:
+                            motif = ("relecture incomplète" if issue == "indetermine"
+                                     else f"statut lu « {paiement._lisible(statut_lu)} »")
+                            paiement.signaler_non_conclu(ident, motif, _ids_lomi(ids))
                     raise HTTPException(status_code=500, detail="Paiement non confirmé, à rejouer")
                 if issue in ("failed", "expired"):
                     # Succès annoncé, échec relu : la ligne est fermée d'après la relecture.

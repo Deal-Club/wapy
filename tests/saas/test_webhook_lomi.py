@@ -376,7 +376,11 @@ def test_webhook_lecture_impossible_500_et_evenement_non_enregistre(sf, client, 
     r = _poster(client, corps)
     assert r.status_code == 500
     _rien_n_a_bouge(sf, p, t)
-    assert alertes == []
+    # I1 : succès signé non conclu -> alerte immédiate, identifiants seulement.
+    assert len(alertes) == 1 and f"n°{p.id}" in alertes[0] and "Chez Awa" not in alertes[0]
+    assert CLE not in alertes[0] and WHSEC not in alertes[0]
+    assert _poster(client, corps).status_code == 500
+    assert len(alertes) == 1  # une fois par paiement et par jour
 
     # lomi rejoue la même livraison : cette fois la relecture répond.
     lomi_lu.reponse = _lecture(p)
@@ -386,7 +390,7 @@ def test_webhook_lecture_impossible_500_et_evenement_non_enregistre(sf, client, 
     assert v.get(models.Payment, p.id).status == "completed"
     assert v.get(models.Subscription, t.id).status == "active"
     assert v.get(models.WebhookEvent, "evt_1") is not None
-    assert len(lomi_lu.appels) == 2
+    assert len(lomi_lu.appels) == 3
 
 
 @pytest.mark.parametrize("evenement", ["SUBSCRIPTION_CREATED", "CUSTOMER_CREATED", ""])
@@ -501,9 +505,15 @@ def test_webhook_relecture_en_attente_500_sans_noter_l_evenement(sf, client, lom
     p = _paiement(s, t)
     lomi_lu.reponse = _lecture(p, statut=statut)
     corps = _corps(_enveloppe(ref=p.wapy_ref))
-    assert _poster(client, corps).status_code == 500
+    for _ in range(3):
+        assert _poster(client, corps).status_code == 500
     _rien_n_a_bouge(sf, p, t)
-    assert alertes == []
+    # I1 : `pending` est l'attente normale (rien à signaler) ; `held` ou un statut
+    # inconnu après un succès signé : alerte immédiate, une fois par jour.
+    if statut == "pending":
+        assert alertes == []
+    else:
+        assert len(alertes) == 1 and f"n°{p.id}" in alertes[0] and statut in alertes[0]
     lomi_lu.reponse = _lecture(p)
     assert _poster(client, corps).status_code == 200
     assert sf().get(models.Payment, p.id).status == "completed"
@@ -1099,3 +1109,73 @@ def test_webhook_session_completed_sans_transaction_n_active_pas(sf, client, mon
     v = sf()
     assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == ("completed", "tx_7")
     assert v.get(models.Subscription, t.id).status == "active"
+
+
+# --- Succès signé non conclu, journaux bornés (I1, I3) ------------------------------
+
+def test_signaler_non_conclu_une_fois_par_paiement_et_par_jour(alertes):
+    jour = datetime(2026, 10, 26, 9, 0)
+    assert paiement.signaler_non_conclu(4, "relecture impossible", "Événement : e1", jour) is True
+    assert paiement.signaler_non_conclu(4, "relecture impossible", "Événement : e2", jour + timedelta(hours=5)) is False
+    assert paiement.signaler_non_conclu(5, "statut held", "", jour) is True
+    assert paiement.signaler_non_conclu(4, "relecture impossible", "", jour + timedelta(days=1)) is True
+    assert len(alertes) == 3 and all("non conclu" in a for a in alertes)
+
+
+def test_webhook_relecture_incomplete_signalee_une_seule_fois_dans_la_journee(sf, client, lomi_lu, alertes):
+    # L'alerte « relecture incomplète » part ; l'alerte « non conclu » ne la double pas.
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p, devise="")
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    for _ in range(3):
+        assert _poster(client, corps).status_code == 500
+    assert len(alertes) == 1 and "relecture incomplète" in alertes[0]
+
+
+def test_webhook_succes_signe_memorise_pour_le_rattrapage(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = lomi.LomiError("lomi a répondu HTTP 503")
+    assert _envoyer(client, _enveloppe(ref=p.wapy_ref)).status_code == 500
+    assert p.id in paiement._SUCCES_SIGNALES
+    q = _paiement(s, t, session_id="cs_q")
+    assert _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref=q.wapy_ref)).status_code == 200
+    assert q.id not in paiement._SUCCES_SIGNALES
+
+
+def test_webhook_journaux_de_refus_bornes(sf, client, lomi_lu, journal, monkeypatch):
+    horloge = [1000.0]
+    monkeypatch.setattr(paiement, "_horloge_journal", lambda: horloge[0])
+    corps = _corps(_enveloppe(ref="r"))
+    for _ in range(3):
+        assert _poster(client, corps, signature="0" * 64).status_code == 400
+    assert len([ligne for ligne in journal if "signature invalide" in ligne]) == 1
+    horloge[0] += 61
+    assert _poster(client, corps, signature="0" * 64).status_code == 400
+    assert len([ligne for ligne in journal if "signature invalide" in ligne]) == 2
+    # Non configuré : ERROR au plus une fois par heure, 503 à chaque fois.
+    monkeypatch.delenv("LOMI_WEBHOOK_SECRET")
+    for _ in range(3):
+        assert _poster(client, corps).status_code == 503
+    horloge[0] += 1800
+    assert _poster(client, corps).status_code == 503
+    assert len([ligne for ligne in journal if ligne.startswith("ERROR") and "non configurée" in ligne]) == 1
+    horloge[0] += 1801
+    assert _poster(client, corps).status_code == 503
+    assert len([ligne for ligne in journal if ligne.startswith("ERROR") and "non configurée" in ligne]) == 2
+
+
+def test_webhook_double_debit_seulement_pour_une_transaction_certaine(sf, client, lomi_lu, alertes):
+    # M2 : un identifiant deviné (objet sans marqueur) n'est pas une autre transaction.
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, status="completed", tx_id="tx_paye")
+    devinee = {"id": "evt_g", "event": "PAYMENT_SUCCEEDED", "timestamp": _maintenant(),
+               "data": {"id": "obj_sans_type", "metadata": {"wapy_ref": p.wapy_ref}}}
+    assert _envoyer(client, devinee).status_code == 200
+    assert alertes == []
+    assert _envoyer(client, _enveloppe(event_id="evt_c", ref=p.wapy_ref, tx_id="tx_autre")).status_code == 200
+    assert len(alertes) == 1 and "double débit possible" in alertes[0]

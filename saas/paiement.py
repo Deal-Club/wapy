@@ -60,6 +60,48 @@ _AVERTIS: dict = {}
 # Lignes lomi d'un autre environnement (ou sans environnement) déjà signalées :
 # une alerte par ligne et par processus, partagée par le webhook et le rattrapage.
 _ENV_SIGNALES: set = set()
+# Paiements pour lesquels un webhook de succès SIGNÉ a été reçu : si le rattrapage
+# les ferme ensuite (failed, expired), les signaux se contredisent.
+_SUCCES_SIGNALES: set = set()
+# Succès signé non conclu par le webhook : jour de la dernière alerte, par paiement.
+_NON_CONCLUS: dict = {}
+# Clés lomi absentes alors que des paiements lomi attendent : {"alerte": jour, "journal": instant}.
+_CLES_ABSENTES: dict = {}
+# Journaux bornés (refus du webhook) : clé -> instant (horloge monotone) du dernier.
+_JOURNAUX_LIMITES: dict = {}
+_horloge_journal = time.monotonic
+
+
+def journaliser_au_plus(cle: str, intervalle: float, niveau: int, message: str, *args) -> bool:
+    """Journalise au plus une fois par `intervalle` secondes pour `cle`. Vrai si écrit."""
+    t = _horloge_journal()
+    dernier = _JOURNAUX_LIMITES.get(cle)
+    if dernier is not None and t - dernier < intervalle:
+        return False
+    _JOURNAUX_LIMITES[cle] = t
+    logger.log(niveau, message, *args)
+    return True
+
+
+def noter_non_conclu(ident, now: "datetime | None" = None) -> None:
+    """Le paiement vient d'être signalé (par une autre alerte) : rien de plus aujourd'hui."""
+    _NON_CONCLUS[ident] = (now or datetime.utcnow()).date()
+
+
+def signaler_non_conclu(ident, motif: str, detail: str = "", now: "datetime | None" = None) -> bool:
+    """Succès signé que le webhook ne peut pas conclure : alerte directe (rien n'est
+    écrit), une fois par paiement et par jour, identifiants seulement. Vrai si envoyée."""
+    jour = (now or datetime.utcnow()).date()
+    if _NON_CONCLUS.get(ident) == jour:
+        return False
+    _NON_CONCLUS[ident] = jour
+    alerter(
+        "⚠️ <b>Paiement lomi : succès signé non conclu</b>\n"
+        f"Paiement n°{ident} : {motif}.\n"
+        f"{detail + chr(10) if detail else ''}"
+        "Rien n'a été appliqué ; lomi rejouera et le rattrapage relira la ligne. "
+        "Le client a peut-être payé : vérifier dans le tableau de bord lomi.")
+    return True
 
 
 def alerter(texte: str) -> None:
@@ -418,6 +460,13 @@ def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: 
         res = lomi.create_checkout(amount, titre, ref,
                                    success_url=f"{public_url}/dashboard?paid=1",
                                    cancel_url=f"{public_url}/dashboard")
+        # Réponse contrôlée avant d'être enregistrée ou rendue au client : un
+        # identifiant hors format ne serait jamais relu, un lien non https jamais ouvert.
+        if not lomi.identifiant_sur(res.get("session_id")):
+            raise lomi.LomiError("identifiant de session lomi hors format")
+        url = res.get("url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise lomi.LomiError("lien de paiement lomi hors format")
     except Exception as e:
         try:
             p.status = "failed"
@@ -532,6 +581,33 @@ def _autres_environnements(session_factory, limite: int = 200) -> None:
     _signaler_environnements([(r[0], r[1]) for r in lignes])
 
 
+def _cles_absentes(session_factory, now) -> None:
+    """lomi inutilisable : si des paiements lomi attendent, ERROR (au plus une fois par
+    heure) et alerte (au plus une fois par jour). Ils ne sont pas relus. Ne lève jamais."""
+    P = models.Payment
+    try:
+        s = session_factory()
+        try:
+            n = s.query(P.id).filter(P.provider == "lomi", P.status == "pending").count()
+        finally:
+            _fermer(s)
+    except Exception as e:
+        logger.error("Rattrapage lomi : lecture des paiements en attente impossible (%s)", type(e).__name__)
+        return
+    if not n:
+        return
+    dernier = _CLES_ABSENTES.get("journal")
+    if dernier is None or now - dernier >= timedelta(hours=1):
+        _CLES_ABSENTES["journal"] = now
+        logger.error("Rattrapage lomi : clés lomi absentes ou incohérentes, %d paiement(s) lomi "
+                     "en attente non relus", n)
+    if _CLES_ABSENTES.get("alerte") != now.date():
+        _CLES_ABSENTES["alerte"] = now.date()
+        alerter("⚠️ <b>Facturation lomi : clés absentes ou incohérentes</b>\n"
+                f"{n} paiement(s) lomi en attente non relus (ni webhook ni rattrapage). "
+                "Remettre les clés lomi dans le .env (même en repli GeniusPay) tant qu'il en reste.")
+
+
 def _oublier(vivants: set) -> None:
     """Les mémoires du rattrapage ne gardent que les lignes encore candidates."""
     for memoire in (_DERNIERS_ESSAIS, _ERREURS_CONSECUTIVES, _ERREURS_SIGNALEES,
@@ -569,7 +645,23 @@ def _expirer(s, payment, now) -> "str | None":
     ligne et statut relu sous verrou, une issue concurrente n'est pas écrasée.
     Rend « expire » (journalisé par l'appelant après son commit) ou None."""
     issue = traiter_lecture(s, payment, {"statut": "expired"}, now, exiger_pending=True)
-    return "expire" if issue == "expired" else None
+    if issue != "expired":
+        return None
+    _si_succes_annonce(s, payment, issue)
+    return "expire"
+
+
+def _si_succes_annonce(s, payment, issue: str) -> None:
+    """Ligne fermée (failed, expired) alors qu'un webhook de succès SIGNÉ a été reçu
+    pour elle : alerte après le commit (rien ne part si la fermeture est annulée)."""
+    if payment.id not in _SUCCES_SIGNALES:
+        return
+    alerter_apres_commit(s, (
+        "⚠️ <b>Paiement lomi : signaux contradictoires, client peut-être payé</b>\n"
+        f"Paiement n°{payment.id} : lomi a annoncé un succès (webhook signé), le rattrapage "
+        f"ferme la ligne « {issue} ».\n"
+        "Rien n'a été appliqué : vérifier dans le tableau de bord lomi, puis activer ou "
+        "rembourser à la main."))
 
 
 def _garder(s, payment, cause: str, now) -> str:
@@ -619,6 +711,8 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
         if issue == "completed":
             return "actives"
         if issue in _FERMEES:
+            if issue in ("failed", "expired"):
+                _si_succes_annonce(s, payment, issue)
             return "fermes"
         if (issue == "attente" and lecture.get("source") == "session" and not tx
                 and lecture.get("statut_session") == "expired" and payment.created_at is not None
@@ -659,10 +753,11 @@ def _erreur(candidat, e, now) -> None:
         logger.warning("Rattrapage lomi : paiement %s non traité (%s), erreur n°%s de suite",
                        ident, cause, n)
     conflit = isinstance(e, IntegrityError)
-    persistante = n >= RATTRAPAGE_ERREURS_MAX and cree is not None and now - cree >= RATTRAPAGE_EXPIRATION
+    # Quel que soit l'âge de la ligne (I1) : un client qui a payé ne reste pas 24 h sans signal.
+    persistante = n >= RATTRAPAGE_ERREURS_MAX
     if not (conflit or persistante) or _ERREURS_SIGNALEES.get(ident) == jour:
         return
-    motif = "conflit d'unicité en base" if conflit else f"{n} échecs de suite, ligne de plus de 24 h"
+    motif = "conflit d'unicité en base" if conflit else f"{n} échecs de suite"
     try:
         alerter(
             "⚠️ <b>Paiement à vérifier : rattrapage lomi impossible</b>\n"
@@ -719,9 +814,10 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
     `horloge` remplace `time.monotonic` (tests).
     """
     bilan = {"actives": 0, "fermes": 0, "gardes": 0, "erreurs": 0}
-    if not lomi.configure():
-        return bilan  # échec fermé : ni relecture ni journal
     now = now or datetime.utcnow()
+    if not lomi.configure():
+        _cles_absentes(session_factory, now)  # échec fermé : jamais de relecture
+        return bilan
     lire = lecteur or lomi.lire_paiement_verifie
     horloge = horloge or time.monotonic
     debut = horloge()

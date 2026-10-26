@@ -762,3 +762,21 @@ def test_montant_net_ou_brut(sf, alertes, montant, brut, issue):
     lu = _lecture(p, montant=p.amount if montant == "LIGNE" else montant,
                   montant_brut=p.amount if brut == "LIGNE" else brut)
     assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == issue
+
+
+# --- demarrer : réponse de lomi contrôlée (I1) -----------------------------------
+
+@pytest.mark.parametrize("session_id, url", [
+    ("../cs", "https://checkout.lomi/x"), ("cs 1", "https://checkout.lomi/x"), ("c" * 121, "https://checkout.lomi/x"),
+    ("cs_1", "http://checkout.lomi/x"), ("cs_1", "javascript:alert(1)"), ("cs_1", " https://x"),
+])
+def test_demarrer_refuse_une_reponse_hors_format(sf_fichier, monkeypatch, session_id, url):
+    sf = sf_fichier
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    monkeypatch.setattr(paiement.lomi, "create_checkout",
+                        lambda *a, **k: {"session_id": session_id, "url": url, "expires_at": ""})
+    with pytest.raises(lomi.LomiError):
+        paiement.demarrer(s, t, "subscription", "pro", [], 24900, "Abonnement Wapy Pro", "https://wapy.pro")
+    p = sf().query(models.Payment).one()
+    assert p.status == "failed" and p.provider_session_id is None and not p.checkout_url
