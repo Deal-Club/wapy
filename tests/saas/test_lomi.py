@@ -1,0 +1,215 @@
+import hashlib
+import hmac
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import requests
+
+from saas import lomi
+
+SANDBOX = "https://sandbox.api.lomi.africa"
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec")
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+    monkeypatch.delenv("LOMI_API_BASE", raising=False)
+
+
+class Rep:
+    def __init__(self, data, status=200):
+        self._d, self.status_code = data, status
+        self.ok = 200 <= status < 300
+
+    def json(self):
+        if isinstance(self._d, Exception):
+            raise self._d
+        return self._d
+
+
+def _sig(secret, corps):
+    return hmac.new(secret.encode(), corps, hashlib.sha256).hexdigest()
+
+
+def test_signature_valide():
+    corps = b'{"a":1}'
+    assert lomi.verifier_signature("s", corps, _sig("s", corps))
+
+
+def test_signature_refuse_un_octet_modifie():
+    corps = b'{"a":1}'
+    assert not lomi.verifier_signature("s", b'{"a":2}', _sig("s", corps))
+
+
+def test_signature_refuse_secret_vide():
+    corps = b"x"
+    assert not lomi.verifier_signature("", corps, _sig("", corps))
+    assert not lomi.verifier_signature("s", corps, "")
+
+
+def test_horodatage_trop_vieux_refuse():
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    vieux = (now - timedelta(seconds=301)).isoformat()
+    ok = (now - timedelta(seconds=299)).isoformat()
+    assert not lomi.recent(vieux, now)
+    assert lomi.recent(ok, now)
+    assert lomi.recent(ok.replace("+00:00", "Z"), now)
+
+
+def test_horodatage_illisible_refuse():
+    assert not lomi.recent("pas une date")
+    assert not lomi.recent("")
+    assert not lomi.recent(None)
+
+
+def test_creation_envoie_cle_et_reference(monkeypatch):
+    vus = {}
+
+    def fake_post(url, **kw):
+        vus.update(url=url, **kw)
+        return Rep({"id": "cs_1", "checkout_url": "https://pay/x",
+                    "status": "open", "expires_at": "2026-01-01T00:00:00Z"})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    r = lomi.create_checkout(5000, "Abonnement", "ref-9", "https://ok", "https://ko", "a@b.c")
+    assert vus["url"] == SANDBOX + "/checkout-sessions"
+    assert vus["headers"]["X-API-KEY"] == "lomi_sk_test_abc"
+    assert vus["json"]["currency_code"] == "XOF"
+    assert vus["json"]["amount"] == 5000
+    assert vus["json"]["metadata"] == {"wapy_ref": "ref-9"}
+    assert vus["json"]["customer_email"] == "a@b.c"
+    assert vus["timeout"] == (3, 10)
+    assert r == {"session_id": "cs_1", "url": "https://pay/x",
+                 "expires_at": "2026-01-01T00:00:00Z"}
+
+
+def test_creation_ne_reessaie_pas(monkeypatch):
+    appels = []
+
+    def fake_post(url, **kw):
+        appels.append(1)
+        raise requests.Timeout("lent lomi_sk_test_abc")
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    with pytest.raises(lomi.LomiError) as e:
+        lomi.create_checkout(5000, "t", "r", "https://ok", "https://ko")
+    assert len(appels) == 1
+    assert "lomi_sk_test_abc" not in str(e.value)
+
+
+def test_creation_forme_inattendue(monkeypatch):
+    monkeypatch.setattr(requests, "post", lambda u, **k: Rep({"id": "x"}))
+    with pytest.raises(lomi.LomiError):
+        lomi.create_checkout(5000, "t", "r", "https://ok", "https://ko")
+    monkeypatch.setattr(requests, "post", lambda u, **k: Rep({}, 401))
+    with pytest.raises(lomi.LomiError):
+        lomi.create_checkout(5000, "t", "r", "https://ok", "https://ko")
+
+
+def test_cle_de_test_refusee_en_live(monkeypatch):
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.example")
+    assert lomi.configure() is False
+
+
+def test_live_sans_base_refuse(monkeypatch):
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    assert lomi.configure() is False
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.example")
+    assert lomi.configure() is True
+    assert lomi.base_url() == "https://api.example"
+
+
+def test_configure_sandbox_et_incoherences(monkeypatch):
+    assert lomi.configure() is True
+    assert lomi.base_url() == SANDBOX
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")  # clé live en sandbox
+    assert lomi.configure() is False
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    monkeypatch.delenv("LOMI_WEBHOOK_SECRET")
+    assert lomi.configure() is False
+
+
+@pytest.mark.parametrize("brut,attendu", [
+    ("completed", "completed"), ("COMPLETED", "completed"), ("held", "held"),
+    ("open", "pending"), ("pending", "pending"), ("processing", "pending"),
+    ("failed", "failed"), ("cancelled", "failed"), ("canceled", "failed"),
+    ("expired", "expired"), ("refunded", "refunded"),
+    ("succeeded", "inconnu"), ("complete", "inconnu"), ("zzz", "inconnu"),
+    ("", "inconnu"), (None, "inconnu"),
+])
+def test_lire_paiement_normalise_le_statut(monkeypatch, brut, attendu):
+    vus = {}
+
+    def fake_get(url, **kw):
+        vus.update(url=url, **kw)
+        return Rep({"transaction_id": "tx_1", "transaction_status": brut,
+                    "gross_amount": "5000", "currency_code": "XOF",
+                    "metadata": {"wapy_ref": "ref-9"}})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    r = lomi.lire_paiement(tx_id="tx_1")
+    assert vus["url"] == SANDBOX + "/transactions/tx_1"
+    assert vus["headers"]["X-API-KEY"] == "lomi_sk_test_abc"
+    assert vus["timeout"] == (1, 2)
+    assert r["statut"] == attendu
+    assert r["montant"] == 5000 and r["devise"] == "XOF"
+    assert r["ref"] == "ref-9" and r["tx_id"] == "tx_1"
+
+
+def test_lire_paiement_session(monkeypatch):
+    vus = {}
+
+    def fake_get(url, **kw):
+        vus["url"] = url
+        return Rep({"data": {"id": "cs_1", "status": "completed", "amount": 100,
+                             "currency_code": "XOF", "metadata": {"wapy_ref": "r"}}})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    r = lomi.lire_paiement(session_id="cs_1")
+    assert vus["url"] == SANDBOX + "/checkout-sessions/cs_1"
+    assert r["session_id"] == "cs_1" and r["statut"] == "completed" and r["ref"] == "r"
+
+
+def test_lire_paiement_echoue_ferme(monkeypatch):
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement()
+    monkeypatch.setattr(requests, "get", lambda u, **k: Rep({}, 500))
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+    monkeypatch.setattr(requests, "get", lambda u, **k: Rep(ValueError("x")))
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+
+    def boom(u, **k):
+        raise requests.ConnectionError("x")
+
+    monkeypatch.setattr(requests, "get", boom)
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+
+
+VIDE = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": ""}
+
+
+@pytest.mark.parametrize("entree", [{}, None, "x", 3, [], {"data": "x"},
+                                    {"data": None}, {"data": {"object": 5}},
+                                    {"data": {"metadata": "x"}}])
+def test_extraire_identifiants_tolere_les_formes_inconnues(entree):
+    assert lomi.extraire_identifiants(entree) == VIDE
+
+
+def test_extraire_identifiants_nominal():
+    env = {"id": "evt_1", "event": "PAYMENT_SUCCEEDED",
+           "data": {"transaction_id": "tx_1", "checkout_session_id": "cs_1",
+                    "metadata": {"wapy_ref": "ref-9"}}}
+    assert lomi.extraire_identifiants(env) == {
+        "event_id": "evt_1", "event": "PAYMENT_SUCCEEDED",
+        "tx_id": "tx_1", "session_id": "cs_1", "ref": "ref-9"}
+    env2 = {"id": "e", "event": "PAYMENT_FAILED",
+            "data": {"object": {"id": "tx_2", "metadata": {"wapy_ref": "r2"}}}}
+    r = lomi.extraire_identifiants(env2)
+    assert r["tx_id"] == "tx_2" and r["ref"] == "r2"

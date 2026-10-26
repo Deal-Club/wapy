@@ -1,0 +1,228 @@
+"""Client lomi (paiements mobiles et carte, XOF).
+
+Module purement HTTP / crypto : aucun accès base de données.
+
+- create_checkout : crée une session de paiement et renvoie l'URL à ouvrir.
+- lire_paiement : relit l'état d'une transaction / session (source de vérité).
+- verifier_signature / recent : validation des webhooks (HMAC-SHA256 du corps brut).
+- extraire_identifiants : lecture tolérante de l'enveloppe d'un webhook.
+
+Les clés viennent uniquement de l'environnement et ne sont jamais journalisées
+ni placées dans un message d'exception.
+"""
+import hashlib
+import hmac
+import os
+from datetime import datetime, timezone
+
+import requests
+
+SANDBOX_BASE = "https://sandbox.api.lomi.africa"
+PREFIXE_CLE_TEST = "lomi_sk_test_"
+TIMEOUT_CREATION = (3, 10)
+TIMEOUT_LECTURE = (1, 2)
+
+
+class LomiError(Exception):
+    """Erreur lomi (réseau, HTTP ou forme inattendue). Jamais de clé dans le message."""
+
+
+def _mode() -> str:
+    return (os.environ.get("LOMI_ENV") or "sandbox").strip().lower()
+
+
+def _cle() -> str:
+    return os.environ.get("LOMI_SECRET_KEY", "")
+
+
+def configure() -> bool:
+    """Vrai si les secrets sont présents et le mode cohérent avec la clé."""
+    cle = _cle()
+    if not cle or not os.environ.get("LOMI_WEBHOOK_SECRET"):
+        return False
+    mode = _mode()
+    est_test = cle.startswith(PREFIXE_CLE_TEST)
+    if mode == "sandbox":
+        return est_test
+    if mode == "live":
+        return (not est_test) and bool(os.environ.get("LOMI_API_BASE", "").strip())
+    return False
+
+
+def base_url() -> str:
+    if _mode() == "live":
+        return os.environ.get("LOMI_API_BASE", "").strip().rstrip("/")
+    return SANDBOX_BASE
+
+
+def _en_tetes() -> dict:
+    return {"X-API-KEY": _cle(), "Content-Type": "application/json"}
+
+
+def create_checkout(amount: int, titre: str, ref: str, success_url: str,
+                    cancel_url: str, email: str = "") -> dict:
+    """Crée une session de paiement. Une seule tentative, pas de retry."""
+    if not configure():
+        raise LomiError("lomi non configuré")
+    corps = {
+        "amount": int(amount),
+        "currency_code": "XOF",
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "title": titre,
+        "metadata": {"wapy_ref": ref},
+    }
+    if email:
+        corps["customer_email"] = email
+    try:
+        r = requests.post(f"{base_url()}/checkout-sessions", headers=_en_tetes(),
+                          json=corps, timeout=TIMEOUT_CREATION)
+    except requests.RequestException as e:
+        raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
+    if not (200 <= r.status_code < 300):
+        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    try:
+        d = r.json()
+    except ValueError:
+        raise LomiError("réponse lomi illisible") from None
+    if not isinstance(d, dict) or not d.get("id") or not d.get("checkout_url"):
+        raise LomiError("réponse lomi inattendue")
+    return {"session_id": str(d["id"]), "url": str(d["checkout_url"]),
+            "expires_at": d.get("expires_at") or ""}
+
+
+# À confirmer sur le sandbox : correspondance des statuts. Fail closed : seul
+# « completed » est un succès, tout le reste inconnu est « inconnu ».
+_STATUTS = {
+    "completed": "completed",
+    "held": "held",
+    "open": "pending", "pending": "pending", "processing": "pending",
+    "failed": "failed", "cancelled": "failed", "canceled": "failed",
+    "expired": "expired",
+    "refunded": "refunded",
+}
+
+
+def _statut(brut) -> str:
+    if not isinstance(brut, str):
+        return "inconnu"
+    return _STATUTS.get(brut.strip().lower(), "inconnu")
+
+
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _txt(v) -> str:
+    return v if isinstance(v, str) else (str(v) if isinstance(v, int) and not isinstance(v, bool) else "")
+
+
+def _deballer(obj) -> dict:
+    """Retourne l'objet utile, en traversant d'éventuels enveloppes data / data.object."""
+    obj = _dict(obj)
+    data = obj.get("data")
+    if isinstance(data, dict):
+        interne = data.get("object")
+        return _dict(interne) if isinstance(interne, dict) else data
+    return obj
+
+
+def _ref(*objets) -> str:
+    for o in objets:
+        meta = _dict(_dict(o).get("metadata"))
+        ref = meta.get("wapy_ref")
+        if isinstance(ref, str) and ref:
+            return ref
+    return ""
+
+
+def _entier(v) -> int:
+    try:
+        if isinstance(v, bool):
+            return 0
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def lire_paiement(session_id: str = "", tx_id: str = "") -> dict:
+    """Relit une transaction (prioritaire) ou une session de paiement chez lomi."""
+    # À confirmer sur le sandbox : chemins et noms de champs.
+    if tx_id:
+        chemin = f"/transactions/{tx_id}"
+    elif session_id:
+        chemin = f"/checkout-sessions/{session_id}"
+    else:
+        raise LomiError("identifiant de paiement manquant")
+    try:
+        r = requests.get(f"{base_url()}{chemin}", headers=_en_tetes(),
+                         timeout=TIMEOUT_LECTURE)
+    except requests.RequestException as e:
+        raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
+    if not (200 <= r.status_code < 300):
+        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    try:
+        brut = r.json()
+    except ValueError:
+        raise LomiError("réponse lomi illisible") from None
+    if not isinstance(brut, dict):
+        raise LomiError("réponse lomi inattendue")
+    o = _deballer(brut)
+    id_objet = _txt(o.get("id"))
+    tx = _txt(o.get("transaction_id")) or (id_objet if tx_id else "") or tx_id
+    sess = _txt(o.get("checkout_session_id")) or (id_objet if not tx_id else "") or session_id
+    statut = o.get("transaction_status", o.get("status"))
+    montant = o.get("gross_amount", o.get("amount"))
+    return {
+        "statut": _statut(statut),
+        "montant": _entier(montant),
+        "devise": _txt(o.get("currency_code")),
+        "ref": _ref(o, brut),
+        "tx_id": tx,
+        "session_id": sess,
+    }
+
+
+def verifier_signature(secret: str, corps: bytes, signature: str) -> bool:
+    """HMAC-SHA256 hex du corps brut, comparaison en temps constant."""
+    if not secret or not signature or not isinstance(corps, (bytes, bytearray)):
+        return False
+    attendu = hmac.new(secret.encode(), bytes(corps), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(attendu, signature.strip().lower())
+
+
+def recent(timestamp: str, maintenant: "datetime | None" = None, tolerance: int = 300) -> bool:
+    """Vrai si l'horodatage ISO-8601 est à moins de `tolerance` secondes. Illisible => faux."""
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        return False
+    try:
+        ts = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    now = maintenant or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return abs((now - ts).total_seconds()) <= tolerance
+
+
+def extraire_identifiants(enveloppe) -> dict:
+    """Lit l'enveloppe d'un webhook sans jamais lever. Valeurs vides si absentes."""
+    # À confirmer sur le sandbox : emplacement exact des identifiants.
+    res = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": ""}
+    try:
+        env = _dict(enveloppe)
+        res["event_id"] = _txt(env.get("id"))
+        res["event"] = _txt(env.get("event"))
+        data = _dict(env.get("data"))
+        obj = _dict(data.get("object"))
+        for src in (obj, data):
+            if not res["tx_id"]:
+                res["tx_id"] = _txt(src.get("transaction_id")) or _txt(src.get("id"))
+            if not res["session_id"]:
+                res["session_id"] = _txt(src.get("checkout_session_id"))
+        res["ref"] = _ref(obj, data, env)
+    except Exception:
+        pass
+    return res
