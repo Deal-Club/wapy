@@ -1171,3 +1171,35 @@ def test_verrouiller_relit_toujours_la_ligne(sf):
     autre.close()
     assert p.status == "pending"  # copie en mémoire périmée
     assert paiement._verrouiller(s, p).status == "completed"
+
+
+def test_boucle_un_rattrapage_en_erreur_ne_saute_pas_la_suite(monkeypatch):
+    """M7 : le rattrapage a son propre try/except."""
+    from saas import relance
+
+    appels = []
+
+    def note(nom):
+        return lambda *a, **k: appels.append(nom)
+
+    def en_panne(*a, **k):
+        raise RuntimeError("rattrapage en panne")
+
+    monkeypatch.setattr(health, "check_once", note("check_once"))
+    monkeypatch.setattr(health, "enforce_subscriptions", note("enforce_subscriptions"))
+    monkeypatch.setattr(health, "send_booking_reminders", note("send_booking_reminders"))
+    monkeypatch.setattr(health, "entretien_si_du", note("entretien_si_du"))
+    monkeypatch.setattr(relance, "cycle", note("relance"))
+    monkeypatch.setattr(paiement, "rattraper", en_panne)
+    vraie_pause = asyncio.sleep
+
+    async def pause(delai, *a, **k):
+        if delai == 999:
+            raise _Arret()
+        return await vraie_pause(delai, *a, **k)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    with pytest.raises(_Arret):
+        asyncio.run(health.run_health_loop(object(), object(), interval=999))
+    assert appels == ["check_once", "enforce_subscriptions", "send_booking_reminders",
+                      "entretien_si_du", "relance"]

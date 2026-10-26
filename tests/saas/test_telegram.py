@@ -117,3 +117,36 @@ def test_sans_configuration_rien_ne_part_et_rien_ne_casse(monkeypatch):
     assert c.post("/pont/auth/inscription", json={"nom": "App", "email": "dev@b.com", "mot_de_passe": "mdp-solide"}).status_code == 200
     assert appels == []
     assert c.post("/telegram/webhook", json=_callback(1, "valider")).status_code == 403
+
+
+def test_erreur_reseau_journalisee_sans_le_jeton(monkeypatch):
+    """L'exception de `requests` cite l'URL, donc le jeton du bot : seul son type est journalisé."""
+    import logging
+
+    import requests
+
+    jeton = "123:jeton_de_test"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", jeton)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "4242")
+
+    def en_panne(url, **k):
+        raise requests.ConnectionError(f"HTTPSConnectionPool: Max retries exceeded with url: {url}")
+
+    monkeypatch.setattr(requests, "post", en_panne)
+    lignes = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lignes.append(record.getMessage())
+
+    lg = logging.getLogger("wapy.saas")
+    h, niveau = _H(), lg.level
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    try:
+        assert telegram.envoyer("bonjour") is False
+    finally:
+        lg.removeHandler(h)
+        lg.setLevel(niveau)
+    assert lignes and all(jeton not in ligne and "jeton_de_test" not in ligne for ligne in lignes)
+    assert any("ConnectionError" in ligne for ligne in lignes)

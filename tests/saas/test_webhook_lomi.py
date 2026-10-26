@@ -239,7 +239,8 @@ def test_webhook_horodatage_perime_400(sf, client, lomi_lu):
     p = _paiement(s, t)
     lomi_lu.reponse = _lecture(p)
     corps = _corps(_enveloppe(ref=p.wapy_ref))
-    for horodatage in (_maintenant(-600), _maintenant(+600), "pas une date", ""):
+    # M1 : tolérance de 24 h (lomi rejoue ; l'id d'événement dédoublonne).
+    for horodatage in (_maintenant(-86401), _maintenant(+86401), "pas une date", ""):
         r = _poster(client, corps, horodatage=horodatage)
         assert r.status_code == 400 and r.json()["detail"] == "Stale request"
     r = _poster(client, corps, en_tetes={"Content-Type": "application/json", "X-Lomi-Signature": _signer(corps)})
@@ -984,7 +985,7 @@ def test_webhook_ne_journalise_ni_secret_ni_corps(sf, client, lomi_lu, journal):
     env["data"]["description"] = marqueur
     corps = _corps(env)
     _poster(client, corps, signature="0" * 64)                 # signature invalide
-    _poster(client, corps, horodatage=_maintenant(-900))       # périmé
+    _poster(client, corps, horodatage=_maintenant(-90000))     # périmé (plus de 24 h)
     lomi_lu.reponse = lomi.LomiError("lomi a répondu HTTP 503")
     assert _poster(client, corps).status_code == 500           # relecture impossible
     lomi_lu.reponse = _lecture(p, montant=1)
@@ -1179,3 +1180,14 @@ def test_webhook_double_debit_seulement_pour_une_transaction_certaine(sf, client
     assert alertes == []
     assert _envoyer(client, _enveloppe(event_id="evt_c", ref=p.wapy_ref, tx_id="tx_autre")).status_code == 200
     assert len(alertes) == 1 and "double débit possible" in alertes[0]
+
+
+def test_webhook_horodatage_dans_les_24_h_accepte(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    assert _poster(client, corps, horodatage=_maintenant(-301)).status_code == 200
+    assert _poster(client, corps, horodatage=_maintenant(-86000)).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"

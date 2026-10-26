@@ -28,12 +28,15 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
+from fastapi import HTTPException
 from sqlalchemy import event, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from saas import billing, lomi, models, telegram
 
 logger = logging.getLogger("wapy.saas")
+
+PAIEMENTS_EN_COURS_MAX = 5  # paiements lomi en attente (moins de 24 h) par établissement
 
 # Issues définitives : une ligne qui les porte n'est plus jamais rejugée.
 TRANCHES = ("completed", "anomalie", "deja_inclus")
@@ -450,6 +453,15 @@ def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: 
     La ligne est validée AVANT l'appel : un webhook ou le rattrapage la retrouvent
     même si la réponse de lomi se perd. Échec du client : ligne `failed`, LomiError.
     """
+    # Au plus PAIEMENTS_EN_COURS_MAX paiements lomi en attente de moins de 24 h par
+    # établissement (M5) : vérifié avant toute écriture et tout appel à lomi.
+    en_cours = (s.query(models.Payment.id)
+                .filter(models.Payment.tenant_id == tenant.id, models.Payment.provider == "lomi",
+                        models.Payment.status == "pending",
+                        models.Payment.created_at > datetime.utcnow() - RATTRAPAGE_EXPIRATION)
+                .count())
+    if en_cours >= PAIEMENTS_EN_COURS_MAX:
+        raise HTTPException(status_code=429, detail="Un paiement est déjà en cours")
     ref = uuid.uuid4().hex
     p = models.Payment(
         tenant_id=tenant.id, provider="lomi", kind=kind, plan=plan or "",

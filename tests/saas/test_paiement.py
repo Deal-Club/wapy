@@ -780,3 +780,35 @@ def test_demarrer_refuse_une_reponse_hors_format(sf_fichier, monkeypatch, sessio
         paiement.demarrer(s, t, "subscription", "pro", [], 24900, "Abonnement Wapy Pro", "https://wapy.pro")
     p = sf().query(models.Payment).one()
     assert p.status == "failed" and p.provider_session_id is None and not p.checkout_url
+
+
+# --- demarrer : au plus 5 paiements en cours par établissement (M5) ---------------
+
+def test_demarrer_refuse_un_sixieme_paiement_en_cours(sf_fichier, monkeypatch):
+    from fastapi import HTTPException
+    sf = sf_fichier
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    autre = _etablissement(s, statut="trial", plan="")
+    maintenant = datetime.utcnow()
+    for _ in range(5):
+        s.add(models.Payment(tenant_id=t.id, provider="lomi", status="pending", amount=1,
+                             created_at=maintenant - timedelta(hours=23)))
+    # Ne comptent pas : plus de 24 h, closes, GeniusPay, autre établissement.
+    s.add(models.Payment(tenant_id=t.id, provider="lomi", status="pending", amount=1,
+                         created_at=maintenant - timedelta(hours=25)))
+    s.add(models.Payment(tenant_id=t.id, provider="lomi", status="failed", amount=1, created_at=maintenant))
+    s.add(models.Payment(tenant_id=t.id, provider="geniuspay", status="pending", amount=1, created_at=maintenant))
+    s.add(models.Payment(tenant_id=autre.id, provider="lomi", status="pending", amount=1, created_at=maintenant))
+    s.commit()
+    appels = []
+    monkeypatch.setattr(paiement.lomi, "create_checkout", lambda *a, **k: appels.append(1) or {
+        "session_id": "cs_n", "url": "https://checkout.lomi/cs_n", "expires_at": ""})
+    avant = sf().query(models.Payment).count()
+    with pytest.raises(HTTPException) as e:
+        paiement.demarrer(s, t, "subscription", "pro", [], 24900, "Abonnement Wapy Pro", "https://wapy.pro")
+    assert e.value.status_code == 429 and e.value.detail == "Un paiement est déjà en cours"
+    assert appels == [] and sf().query(models.Payment).count() == avant
+    # L'autre établissement n'est pas concerné.
+    assert paiement.demarrer(s, autre, "subscription", "pro", [], 24900, "Abonnement Wapy Pro",
+                             "https://wapy.pro")["checkout_url"] == "https://checkout.lomi/cs_n"

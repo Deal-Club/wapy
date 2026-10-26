@@ -44,7 +44,9 @@ def _post(methode: str, **charge) -> dict:
             return {}
         return r.json() or {}
     except Exception as e:
-        logger.warning("Telegram %s : %s", methode, e)
+        # Le message d'une erreur `requests` cite l'URL, qui contient le jeton du bot :
+        # le type seul est journalisé.
+        logger.warning("Telegram %s : erreur %s", methode, type(e).__name__)
         return {}
 
 

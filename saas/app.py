@@ -1498,7 +1498,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             paiement.journaliser_au_plus("webhook_lomi_signature", 60, logging.WARNING,
                                          "Webhook lomi refusé : signature invalide")
             raise HTTPException(status_code=400, detail="Invalid signature")
-        if not lomi.recent(horodatage):
+        # 24 h de tolérance (M1) : lomi rejoue longtemps ; l'id d'événement dédoublonne.
+        if not lomi.recent(horodatage, tolerance=86400):
             logger.warning("Webhook lomi refusé : horodatage absent ou périmé")
             raise HTTPException(status_code=400, detail="Stale request")
         try:
