@@ -1139,3 +1139,35 @@ def test_ligne_fermee_sans_succes_signe_ne_signale_rien(sf, alertes):
     p = _paiement(s, t)
     assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut="failed"))) == dict(VIDE, fermes=1)
     assert alertes == []
+
+
+# --- Verrou toujours pris, ligne toujours relue (I4) ---------------------------------
+
+def test_rattrapage_pendant_la_relecture_du_webhook_active_une_fois_sans_postgresql(sf, monkeypatch):
+    """SQLite, sans émulation PostgreSQL : le rattrapage active la ligne pendant que
+    la relecture du webhook est en vol ; le webhook relit la ligne et ne réactive pas."""
+    maintenant, fin, p = _abonne(sf)
+    bilans = []
+
+    def lecture_webhook(session_id="", tx_id=""):
+        bilans.append(paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(_lecture(p))))
+        return _lecture(p)
+
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lecture_webhook)
+    client = TestClient(create_app(session_factory=sf))
+    r = _webhook(client, p)
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert bilans == [dict(VIDE, actives=1)]
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)  # une seule période
+
+
+def test_verrouiller_relit_toujours_la_ligne(sf):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    autre = sf()
+    autre.get(models.Payment, p.id).status = "completed"
+    autre.commit()
+    autre.close()
+    assert p.status == "pending"  # copie en mémoire périmée
+    assert paiement._verrouiller(s, p).status == "completed"

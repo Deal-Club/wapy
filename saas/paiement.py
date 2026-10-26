@@ -3,7 +3,8 @@
 - demarrer : enregistre la ligne `Payment` AVANT d'appeler lomi, puis y range la
   session de paiement. Une seule tentative (la création n'est pas idempotente).
 - traiter_lecture : décide d'après une relecture faite chez lomi, jamais sur la
-  seule foi d'une notification. Idempotente ; ligne verrouillée sur PostgreSQL.
+  seule foi d'une notification. Idempotente ; ligne toujours relue (sous verrou
+  sur PostgreSQL).
 - appliquer : applique l'intention (abonnement, montée en gamme, option) à
   l'abonnement et à l'établissement, selon la table des cas obsolètes de la spec.
 - alerter : prévient l'opérateur sur Telegram, sans jamais lever.
@@ -291,18 +292,20 @@ def _signaler_environnements(lignes: list) -> int:
 
 
 def _postgresql(s) -> bool:
+    """Base PostgreSQL (verrou de ligne réel). Informatif : `_verrouiller` relit
+    toujours la ligne, quelle que soit la base."""
     return s.get_bind().dialect.name == "postgresql"
 
 
 def _verrouiller(s, payment):
-    """Relit la ligne sous verrou (PostgreSQL, FOR UPDATE SKIP LOCKED).
+    """Relit TOUJOURS la ligne, sous verrou quand la base le permet.
 
-    None si un autre traitement la tient déjà. `populate_existing` remplace la
-    copie en mémoire par l'état en base : le statut est relu APRÈS le verrou.
-    Ailleurs (SQLite en test), pas de verrou : l'unicité en base garantit le reste.
+    PostgreSQL : FOR UPDATE SKIP LOCKED, None si un autre traitement la tient déjà.
+    Ailleurs (SQLite), la clause est ignorée par le compilateur mais la ligne est
+    relue quand même : `populate_existing` remplace la copie en mémoire par l'état
+    en base, le statut est donc jugé sur la base et jamais sur une copie périmée
+    (sinon une activation concurrente serait réappliquée).
     """
-    if not _postgresql(s):
-        return payment
     return s.execute(
         select(models.Payment).where(models.Payment.id == payment.id)
         .with_for_update(skip_locked=True)
