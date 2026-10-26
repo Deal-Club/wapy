@@ -318,6 +318,10 @@ async def run_health_loop(session_factory, wa_module, interval: int = 120):
     while True:
         try:
             await asyncio.to_thread(check_once, session_factory, wa_module)
+            # Paiements lomi restés en attente (webhook perdu), AVANT l'expiration des
+            # abonnements : un renouvellement payé ne suspend pas le client.
+            from saas import paiement
+            await asyncio.to_thread(paiement.rattraper, session_factory)
             await asyncio.to_thread(enforce_subscriptions, session_factory, wa_module)
             await asyncio.to_thread(send_booking_reminders, session_factory, wa_module)
             await asyncio.to_thread(entretien_si_du, session_factory)
