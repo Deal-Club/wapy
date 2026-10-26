@@ -192,7 +192,31 @@ def test_lire_paiement_echoue_ferme(monkeypatch):
         lomi.lire_paiement(tx_id="t")
 
 
-VIDE = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": ""}
+@pytest.mark.parametrize("brut, attendu", [
+    (28900, 28900), ("28900", 28900), (" 28900 ", 28900),
+    ("28900.00", 28900), ("28900.0", 28900), (28900.0, 28900),
+])
+def test_montant_lu_accepte_entiers_texte_et_decimaux_entiers(monkeypatch, brut, attendu):
+    monkeypatch.setattr(requests, "get", lambda u, **k: Rep(
+        {"transaction_id": "tx_1", "transaction_status": "completed", "gross_amount": brut,
+         "currency_code": "XOF", "metadata": {"wapy_ref": "r"}}))
+    r = lomi.lire_paiement(tx_id="tx_1")
+    assert r["montant"] == attendu and type(r["montant"]) is int
+
+
+@pytest.mark.parametrize("brut", [
+    True, False, "28900.5", 28900.5, -5, "-5", -28900.0, "-28900.00", 0, "0",
+    "abc", "", "  ", None, [], {}, "28 900", "1e4", "٢٨٩٠٠", float("nan"), float("inf"),
+])
+def test_montant_lu_refuse_le_reste_comme_absent(monkeypatch, brut):
+    # Absent (0) : `traiter_lecture` répond « indetermine », jamais une activation.
+    monkeypatch.setattr(requests, "get", lambda u, **k: Rep(
+        {"transaction_id": "tx_1", "transaction_status": "completed", "gross_amount": brut,
+         "currency_code": "XOF", "metadata": {"wapy_ref": "r"}}))
+    assert lomi.lire_paiement(tx_id="tx_1")["montant"] == 0
+
+
+VIDE = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": "", "tx_certain": False}
 
 
 @pytest.mark.parametrize("entree", [{}, None, "x", 3, [], {"data": "x"},
@@ -208,7 +232,7 @@ def test_extraire_identifiants_nominal():
                     "metadata": {"wapy_ref": "ref-9"}}}
     assert lomi.extraire_identifiants(env) == {
         "event_id": "evt_1", "event": "PAYMENT_SUCCEEDED",
-        "tx_id": "tx_1", "session_id": "cs_1", "ref": "ref-9"}
+        "tx_id": "tx_1", "session_id": "cs_1", "ref": "ref-9", "tx_certain": True}
     env2 = {"id": "e", "event": "PAYMENT_FAILED",
             "data": {"object": {"id": "tx_2", "object": "transaction", "metadata": {"wapy_ref": "r2"}}}}
     r = lomi.extraire_identifiants(env2)
@@ -346,6 +370,26 @@ def test_extraire_transaction_par_marqueur_ou_famille():
     assert r["tx_id"] == "tx_1" and r["session_id"] == ""
     r = lomi.extraire_identifiants({"event": "PAYMENT_SUCCEEDED", "data": {"id": "tx_2"}})
     assert r["tx_id"] == "tx_2"
+
+
+def test_extraire_transaction_certaine_ou_devinee():
+    # Certaine : champ `transaction_id`, ou objet marqué « transaction ».
+    assert lomi.extraire_identifiants({"data": {"transaction_id": "tx_1"}})["tx_certain"] is True
+    r = lomi.extraire_identifiants({"data": {"object": {"id": "tx_2", "object": "transaction"}}})
+    assert r["tx_id"] == "tx_2" and r["tx_certain"] is True
+    # Devinée (objet sans marqueur, famille PAYMENT_) : utilisable pour rapprocher,
+    # jamais pour être notée comme transaction du paiement.
+    r = lomi.extraire_identifiants({"event": "PAYMENT_SUCCEEDED", "data": {"id": "tx_3"}})
+    assert r["tx_id"] == "tx_3" and r["tx_certain"] is False
+    assert lomi.extraire_identifiants({"data": {"id": "cs_1", "object": "checkout_session"}})["tx_certain"] is False
+
+
+@pytest.mark.parametrize("ident, sur", [
+    ("tx_1", True), ("a" * 120, True), ("a" * 121, False), ("", False), ("../x", False),
+    ("a b", False), ("é", False), (None, False), (5, False), ("tx_1\n", False),
+])
+def test_identifiant_sur(ident, sur):
+    assert lomi.identifiant_sur(ident) is sur
 
 
 def test_extraire_type_inconnu_ne_devine_pas():

@@ -416,6 +416,41 @@ def test_lecture_completed_active_et_note_la_transaction(sf):
     assert s.get(models.Subscription, t.id).status == "active"
 
 
+def test_transaction_signalee_notee_si_la_relecture_n_en_donne_pas(sf):
+    """Relecture par session sans `transaction_id` : la transaction annoncée par le
+    webhook signé est notée, seulement une fois les contrôles passés, sans jamais
+    remplacer une transaction déjà connue."""
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, p, _lecture(p, tx_id=""), MAINTENANT, tx_signale="tx_evt") == "completed"
+    assert p.provider_tx_id == "tx_evt"
+
+    # La relecture reste prioritaire quand elle donne une transaction.
+    q = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, q, _lecture(q, tx_id="tx_lu"), MAINTENANT, tx_signale="tx_x") == "completed"
+    assert q.provider_tx_id == "tx_lu"
+
+    # Une transaction déjà notée n'est jamais remplacée par celle de l'événement.
+    r = _paiement(s, t, "subscription", plan="pro")
+    r.provider_tx_id = "tx_ancien"
+    s.commit()
+    assert paiement.traiter_lecture(s, r, _lecture(r, tx_id=""), MAINTENANT, tx_signale="tx_evt2") == "completed"
+    assert r.provider_tx_id == "tx_ancien"
+
+
+@pytest.mark.parametrize("lecture_k, issue", [
+    ({"montant": 1}, "anomalie"), ({"ref": ""}, "indetermine"), ({"statut": "pending"}, "attente"),
+])
+def test_transaction_signalee_jamais_notee_si_les_controles_echouent(sf, lecture_k, issue):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    lu = _lecture(p, tx_id="", **lecture_k)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT, tx_signale="tx_evt") == issue
+    assert p.provider_tx_id is None
+
+
 def test_lecture_ne_commit_pas(sf):
     s = sf()
     t = _etablissement(s, statut="trial", plan="")

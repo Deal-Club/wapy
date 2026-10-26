@@ -1561,9 +1561,12 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                     # Événement non enregistré : lomi rejouera.
                     logger.error("Webhook lomi : relecture du paiement %s impossible (%s)", ident, e)
                     raise HTTPException(status_code=500, detail="Relecture du paiement impossible")
+                # Transaction du corps signé : notée seulement si la relecture conforme
+                # n'en donne pas (session sans `transaction_id`), et jamais une devinée.
+                tx_signale = ids["tx_id"] if ids["tx_certain"] and lomi.identifiant_sur(ids["tx_id"]) else ""
                 # Écritures différées jusqu'au commit : un conflit d'unicité y est traité.
                 with s.no_autoflush:
-                    issue = paiement.traiter_lecture(s, pay, lecture)
+                    issue = paiement.traiter_lecture(s, pay, lecture, tx_signale=tx_signale)
                 if issue in _ISSUES_A_REJOUER:
                     # Rien de conclu (ligne tenue ailleurs, paiement pas encore visible
                     # `completed`, relecture incomplète) : ne PAS noter l'événement. Un
@@ -1573,6 +1576,14 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                     paiement.envoyer_alertes(s)  # seules les alertes hors transaction subsistent
                     logger.warning("Webhook lomi : paiement %s, issue %s : à rejouer", ident, issue)
                     raise HTTPException(status_code=500, detail="Paiement non confirmé, à rejouer")
+                if issue in ("failed", "expired"):
+                    # Succès annoncé, échec relu : la ligne est fermée d'après la relecture.
+                    logger.warning("Webhook lomi : %s annoncé, paiement %s relu %s", evenement, ident, issue)
+                    paiement.alerter_apres_commit(s, (
+                        "⚠️ <b>Paiement lomi : signaux contradictoires</b>\n"
+                        f"lomi annonce {_e(evenement)} (événement {_e(ids['event_id'])}) mais la "
+                        f"relecture du paiement n°{ident} indique « {issue} ».\n"
+                        "Ligne fermée, rien n'a été appliqué : vérifier dans le tableau de bord lomi."))
             logger.info("Webhook lomi : paiement %s, issue %s", ident, issue)
         else:
             # PAYMENT_FAILED : une tentative a échoué, rien n'est écrit sur la ligne. Elle
@@ -1604,7 +1615,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         # Taille bornée AVANT tout calcul de signature, sans tout charger en mémoire :
         # longueur annoncée, puis longueur réelle (envoi par morceaux, sans en-tête).
         annoncee = request.headers.get("content-length") or ""
-        if annoncee.isdigit() and int(annoncee) > _CORPS_MAX_LOMI:
+        if annoncee.isascii() and annoncee.isdigit() and int(annoncee) > _CORPS_MAX_LOMI:
             raise HTTPException(status_code=413, detail="Payload too large")
         morceaux, taille = [], 0
         async for morceau in request.stream():

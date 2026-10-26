@@ -153,13 +153,32 @@ def _ref(*objets) -> str:
     return ""
 
 
+_MONTANT_TEXTE = re.compile(r"^([0-9]+)(?:\.0+)?$")
+
+
 def _entier(v) -> int:
-    try:
-        if isinstance(v, bool):
-            return 0
-        return int(v)
-    except (TypeError, ValueError):
+    """Montant entier strictement positif, 0 (absent) pour tout le reste.
+
+    Accepte 28900, "28900", "28900.00", 28900.0. Refuse les booléens, les
+    décimales non entières, les négatifs et le reste : la relecture est alors
+    « indéterminée », jamais conforme."""
+    if isinstance(v, bool):
         return 0
+    if isinstance(v, int):
+        return v if v > 0 else 0
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and v > 0 else 0  # nan, inf : is_integer() faux
+    if isinstance(v, str):
+        m = _MONTANT_TEXTE.match(v.strip())
+        if m:
+            n = int(m.group(1))
+            return n if n > 0 else 0
+    return 0
+
+
+def identifiant_sur(v) -> bool:
+    """Identifiant lomi utilisable tel quel (chemin d'URL, colonne de 120 caractères)."""
+    return isinstance(v, str) and 0 < len(v) <= 120 and bool(_ID_SUR.fullmatch(v))  # « $ » tolère un \n final
 
 
 def lire_paiement(session_id: str = "", tx_id: str = "") -> dict:
@@ -249,9 +268,12 @@ def _genre(src: dict) -> str:
 
 
 def extraire_identifiants(enveloppe) -> dict:
-    """Lit l'enveloppe d'un webhook sans jamais lever. Valeurs vides si absentes."""
+    """Lit l'enveloppe d'un webhook sans jamais lever. Valeurs vides si absentes.
+
+    `tx_certain` : l'identifiant de transaction vient d'un champ `transaction_id` ou
+    d'un objet marqué « transaction » (et non deviné d'un objet sans marqueur)."""
     # À confirmer sur le sandbox : emplacement exact des identifiants.
-    res = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": ""}
+    res = {"event_id": "", "event": "", "tx_id": "", "session_id": "", "ref": "", "tx_certain": False}
     try:
         env = _dict(enveloppe)
         res["event_id"] = _txt(env.get("id"))
@@ -263,13 +285,14 @@ def extraire_identifiants(enveloppe) -> dict:
             genre = _genre(src)
             if not res["tx_id"]:
                 res["tx_id"] = _txt(src.get("transaction_id"))
+                res["tx_certain"] = bool(res["tx_id"])
             if not res["session_id"]:
                 res["session_id"] = _txt(src.get("checkout_session_id"))
             ident = _txt(src.get("id"))
             if ident and genre == "session":
                 res["session_id"] = res["session_id"] or ident
-            elif ident and (genre == "transaction" or (genre == "" and famille_paiement)):
-                res["tx_id"] = res["tx_id"] or ident
+            elif ident and not res["tx_id"] and (genre == "transaction" or (genre == "" and famille_paiement)):
+                res["tx_id"], res["tx_certain"] = ident, genre == "transaction"
         res["ref"] = _ref(obj, data, env)
     except Exception:
         pass

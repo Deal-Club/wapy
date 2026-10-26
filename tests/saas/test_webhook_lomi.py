@@ -555,6 +555,89 @@ def test_webhook_ligne_tranchee_autre_transaction_alerte_double_debit(sf, client
     assert len(alertes) == 1
 
 
+# --- Transaction notée après une relecture par session (N1) ----------------------
+
+def test_webhook_relecture_par_session_sans_transaction_note_celle_de_l_evenement(sf, client, lomi_lu, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, session_id="cs_1")
+    ident = p.id
+    # L'objet session relu chez lomi ne porte pas de `transaction_id`.
+    lomi_lu.reponse = _lecture(p, tx_id="")
+    assert _envoyer(client, _enveloppe(event_id="evt_ok", ref=p.wapy_ref, tx_id="tx_evt")).status_code == 200
+    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": ""}]
+    v = sf()
+    assert (v.get(models.Payment, ident).status, v.get(models.Payment, ident).provider_tx_id) == ("completed", "tx_evt")
+    v.close()
+    assert alertes == []
+
+    # La garde « double débit » fonctionne donc pour ce paiement...
+    assert _envoyer(client, _enveloppe(event_id="evt_2", ref=p.wapy_ref, tx_id="tx_autre")).status_code == 200
+    assert len(alertes) == 1 and "double débit possible" in alertes[0]
+    # ...et un remboursement qui ne cite que la transaction est rapproché.
+    r = _envoyer(client, _enveloppe(event="REFUND_COMPLETED", event_id="evt_r", ref="", session_id="", tx_id="tx_evt"))
+    assert r.status_code == 200
+    assert len(alertes) == 2 and f"n°{ident}" in alertes[1] and "non rapproché" not in alertes[1]
+
+
+def test_webhook_transaction_devinee_ou_douteuse_jamais_notee(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    # Identifiant d'un objet sans marqueur de type : rien ne dit que c'est une transaction.
+    p = _paiement(s, t, session_id="cs_1")
+    lomi_lu.reponse = _lecture(p, tx_id="")
+    devinee = {"id": "evt_g", "event": "PAYMENT_SUCCEEDED", "timestamp": _maintenant(),
+               "data": {"id": "obj_sans_type", "metadata": {"wapy_ref": p.wapy_ref}}}
+    assert _envoyer(client, devinee).status_code == 200
+    # Identifiant hors format (trop long) : jamais écrit en base.
+    q = _paiement(s, t, session_id="cs_2")
+    lomi_lu.reponse = _lecture(q, tx_id="")
+    assert _envoyer(client, _enveloppe(event_id="evt_l", ref=q.wapy_ref, tx_id="t" * 200, session_id="cs_2")).status_code == 200
+    v = sf()
+    assert [(v.get(models.Payment, x.id).status, v.get(models.Payment, x.id).provider_tx_id) for x in (p, q)] == [
+        ("completed", None), ("completed", None)]
+
+
+def test_webhook_transaction_deja_connue_jamais_remplacee(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, session_id="cs_1", tx_id="tx_ancien")
+    lomi_lu.reponse = _lecture(p, tx_id="")
+    assert _envoyer(client, _enveloppe(ref=p.wapy_ref, tx_id="tx_evt")).status_code == 200
+    v = sf()
+    assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == ("completed", "tx_ancien")
+
+
+# --- Succès annoncé, relecture en échec (O3) --------------------------------------
+
+@pytest.mark.parametrize("statut", ["failed", "expired"])
+def test_webhook_succes_annonce_mais_relu_en_echec_alerte_signaux_contradictoires(
+        sf, client, lomi_lu, monkeypatch, statut):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    ident = p.id
+    vus = []
+
+    def envoyer(texte, *a, **k):
+        autre = sf()
+        vus.append((texte, autre.get(models.Payment, ident).status,
+                    autre.get(models.WebhookEvent, "evt_1") is not None))
+        autre.close()
+        return True
+
+    monkeypatch.setattr(paiement.telegram, "envoyer", envoyer)
+    lomi_lu.reponse = _lecture(p, statut=statut)
+    r = _envoyer(client, _enveloppe(ref=p.wapy_ref))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert len(vus) == 1
+    texte, statut_en_base, evenement_note = vus[0]
+    assert statut_en_base == statut and evenement_note  # envoyée après le commit
+    assert "signaux contradictoires" in texte and "PAYMENT_SUCCEEDED" in texte and f"n°{ident}" in texte
+    assert p.wapy_ref not in texte and "Chez Awa" not in texte  # événement et n° de paiement seulement
+    assert sf().get(models.Subscription, t.id).status == "trial"
+
+
 # --- Remboursements et litiges (M2) ----------------------------------------------
 
 @pytest.mark.parametrize("evenement", ["REFUND_COMPLETED", "DISPUTE_CREATED"])
@@ -623,6 +706,44 @@ def test_webhook_corps_trop_gros_413_avant_toute_signature(sf, client, lomi_lu, 
     # Corps de taille ordinaire : traité normalement.
     assert _envoyer(client, _enveloppe(ref=p.wapy_ref)).status_code == 200
     assert calculs == [1]
+
+
+def _asgi_post(app, chemin, corps, en_tetes):
+    """Requête ASGI brute : le TestClient réencode les en-têtes en UTF-8, alors
+    qu'uvicorn transmet les octets tels quels (Starlette les lit en latin-1)."""
+    import asyncio
+
+    messages, lu = [], [False]
+
+    async def recevoir():
+        if not lu[0]:
+            lu[0] = True
+            return {"type": "http.request", "body": corps, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def envoyer(m):
+        messages.append(m)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": chemin, "raw_path": chemin.encode(), "query_string": b"",
+             "root_path": "", "headers": en_tetes, "client": ("127.0.0.1", 1234),
+             "server": ("testserver", 80)}
+    asyncio.run(app(scope, recevoir, envoyer))
+    return next(m["status"] for m in messages if m["type"] == "http.response.start")
+
+
+@pytest.mark.parametrize("annoncee", [b"\xb2", b"\xb9\xb2\xb3"])  # « ² », « ¹²³ » : isdigit() vrai, int() échoue
+def test_webhook_longueur_annoncee_non_ascii_sans_erreur_500(sf, client, lomi_lu, annoncee):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    statut = _asgi_post(client.app, "/webhook/lomi", corps, [
+        (b"content-type", b"application/json"), (b"content-length", annoncee),
+        (b"x-lomi-signature", _signer(corps).encode()), (b"x-lomi-timestamp", _maintenant().encode())])
+    assert statut == 200  # longueur réelle contrôlée, traitement normal
+    assert sf().get(models.Payment, p.id).status == "completed"
 
 
 def test_webhook_montant_different_anomalie_et_alerte_apres_commit(sf, client, lomi_lu, monkeypatch):

@@ -226,8 +226,13 @@ def _indetermine(s, payment, absents: list) -> str:
     return "indetermine"
 
 
-def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None) -> str:
+def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
+                    tx_signale: str = "") -> str:
     """Décide d'après une relecture chez lomi (`lomi.lire_paiement`). Ne valide rien.
+
+    `tx_signale` : transaction annoncée par un webhook SIGNÉ (identifiant sûr, de
+    genre transaction). Notée seulement si la relecture conforme n'en donne pas et
+    que la ligne n'en a pas déjà une (relecture par session sans `transaction_id`).
 
     Issue : deja_traite | verrouille | attente | indetermine | failed | expired |
     refunded | anomalie | completed | deja_inclus. Échec fermé : seule une lecture
@@ -286,7 +291,10 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None) ->
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Paiement lu chez lomi non conforme : " + ", ".join(ecarts))
 
-    payment.provider_tx_id = _texte(lecture.get("tx_id")) or payment.provider_tx_id
+    # Contrôles passés : la transaction relue prime ; à défaut celle du webhook
+    # signé, sans jamais remplacer une transaction déjà connue.
+    payment.provider_tx_id = (_texte(lecture.get("tx_id")) or payment.provider_tx_id
+                              or _texte(tx_signale) or None)
     return appliquer(s, payment, now)
 
 
