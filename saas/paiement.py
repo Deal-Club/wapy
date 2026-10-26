@@ -7,16 +7,20 @@
 - appliquer : applique l'intention (abonnement, montée en gamme, option) à
   l'abonnement et à l'établissement, selon la table des cas obsolètes de la spec.
 - alerter : prévient l'opérateur sur Telegram, sans jamais lever.
+- envoyer_alertes : expédie les alertes mises en file par les fonctions ci-dessus.
 
 `appliquer` et `traiter_lecture` ne valident (commit) rien : l'appelant le fait,
 pour que l'activation et l'enregistrement de l'événement de webhook tombent dans
-la même transaction de base.
+la même transaction de base. Elles n'envoient rien non plus : leurs alertes
+attendent dans la session, et l'appelant appelle `envoyer_alertes(s)` APRÈS son
+commit — jamais d'appel réseau pendant que la ligne est verrouillée, jamais
+d'alerte pour une transaction annulée (la file est vidée au rollback).
 """
 import logging
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from saas import billing, lomi, models, telegram
 
@@ -24,6 +28,9 @@ logger = logging.getLogger("wapy.saas")
 
 # Issues définitives : une ligne qui les porte n'est plus jamais rejugée.
 TRANCHES = ("completed", "anomalie", "deja_inclus")
+
+_FILE = "alertes_paiement"
+_ECOUTE = "alertes_paiement_ecoute"
 
 
 def alerter(texte: str) -> None:
@@ -36,17 +43,42 @@ def alerter(texte: str) -> None:
         logger.error("Alerte facturation non transmise (erreur %s) : %s", type(e).__name__, texte)
 
 
+def _vider_file(session, transaction) -> None:
+    """Rollback : les alertes de la transaction annulée ne doivent jamais partir."""
+    session.info.pop(_FILE, None)
+
+
+def _mettre_en_file(s, texte: str) -> None:
+    s.info.setdefault(_FILE, []).append(texte)
+    if not s.info.get(_ECOUTE):
+        event.listen(s, "after_soft_rollback", _vider_file)
+        s.info[_ECOUTE] = True
+
+
+def envoyer_alertes(s) -> int:
+    """Envoie puis vide les alertes en file. À appeler après le commit. Ne lève jamais."""
+    try:
+        textes = s.info.pop(_FILE, None) or []
+    except Exception as e:
+        logger.error("File d'alertes facturation illisible (%s)", type(e).__name__)
+        return 0
+    for texte in textes:
+        alerter(texte)
+    return len(textes)
+
+
 def _signaler(s, payment, kind: str, issue: str, raison: str) -> None:
     tenant = s.get(models.Tenant, payment.tenant_id)
-    nom = telegram._echapper(tenant.name) if tenant else f"établissement n°{payment.tenant_id}"
+    nom = telegram._echapper(tenant.name or "") if tenant else f"établissement n°{payment.tenant_id}"
     ref = payment.wapy_ref or payment.reference or "?"
-    alerter(
+    montant = f"{payment.amount} XOF" if payment.amount is not None else "montant inconnu"
+    _mettre_en_file(s, (
         f"⚠️ <b>Paiement à vérifier : {issue}</b>\n"
         f"{nom}\n"
-        f"Type : {telegram._echapper(kind or '?')} · Montant : {payment.amount} XOF\n"
+        f"Type : {telegram._echapper(kind or '?')} · Montant : {montant}\n"
         f"Réf. : {telegram._echapper(ref)}\n"
         f"{raison}"
-    )
+    ))
 
 
 def _refuser(s, payment, kind: str, issue: str, raison: str) -> str:
@@ -62,17 +94,29 @@ def _texte(v) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _lisible(v) -> str:
+    """Valeur pour une alerte : jamais « None »."""
+    return "inconnu" if v is None else telegram._echapper(str(v))
+
+
 def _prix_plan(plan) -> int:
     return billing.PLANS.get(plan, {}).get("price", 0) if isinstance(plan, str) else 0
 
 
-def appliquer(s, payment, now: "datetime | None" = None, intent: "dict | None" = None) -> str:
+def appliquer(s, payment, now: "datetime | None" = None, intent: "dict | None" = None,
+              prolonger: bool = True) -> str:
     """Applique l'intention du paiement. Issue : completed | anomalie | deja_inclus.
 
     `intent` ({kind, plan, addons}) prime sur les colonnes de la ligne : le webhook
     GeniusPay n'a l'intention que dans les métadonnées du fournisseur.
-    Ne valide rien (pas de commit).
+    `prolonger` : un abonnement encore en cours est prolongé depuis son échéance.
+    Faux pour GeniusPay, qui garde sa règle historique (maintenant + période) :
+    sans ligne `Payment`, rien n'y détecte une notification relivrée, et seule
+    cette règle rend la relivraison inoffensive.
+    Une ligne déjà tranchée n'est jamais réappliquée. Ne valide rien (pas de commit).
     """
+    if payment.status in TRANCHES:
+        return payment.status
     now = now or datetime.utcnow()
     src = intent if intent is not None else {
         "kind": payment.kind, "plan": payment.plan, "addons": payment.addons}
@@ -95,7 +139,8 @@ def appliquer(s, payment, now: "datetime | None" = None, intent: "dict | None" =
             sub = models.Subscription(tenant_id=tenant.id)
             s.add(sub)
         depart = now
-        if sub.status == "active" and sub.current_period_end and sub.current_period_end > now:
+        if (prolonger and sub.status == "active" and sub.current_period_end
+                and sub.current_period_end > now):
             depart = sub.current_period_end
         sub.plan, sub.addons, sub.status = plan, addons, "active"
         sub.current_period_end = depart + timedelta(days=billing.PERIOD_DAYS)
@@ -188,7 +233,7 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None) ->
     if lecture.get("devise") != "XOF":
         ecarts.append(f"devise lue {telegram._echapper(_texte(lecture.get('devise')) or '?')}")
     if type(montant) is not int or (payment.amount or 0) <= 0 or montant != payment.amount:
-        ecarts.append(f"montant lu {telegram._echapper(str(montant))} au lieu de {payment.amount}")
+        ecarts.append(f"montant lu {_lisible(montant)} au lieu de {_lisible(payment.amount)}")
     if not payment.wapy_ref or lecture.get("ref") != payment.wapy_ref:
         ecarts.append("référence différente")
     if ecarts:
@@ -214,17 +259,27 @@ def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: 
     )
     s.add(p)
     s.commit()
+    ident = p.id
     try:
         res = lomi.create_checkout(amount, titre, ref,
                                    success_url=f"{public_url}/dashboard?paid=1",
                                    cancel_url=f"{public_url}/dashboard")
     except Exception as e:
-        p.status = "failed"
-        s.commit()
+        try:
+            p.status = "failed"
+            s.commit()
+        except Exception as e2:
+            # Base indisponible à son tour : la ligne reste `pending`, le
+            # rattrapage la fermera. L'erreur remontée reste celle de lomi.
+            try:
+                s.rollback()
+            except Exception:
+                pass  # connexion perdue : la session est de toute façon à jeter
+            logger.error("Paiement lomi %s : échec non enregistré (%s)", ident, type(e2).__name__)
         if isinstance(e, lomi.LomiError):
-            logger.error("Paiement lomi %s : création refusée (%s)", p.id, e)
-            raise
-        logger.error("Paiement lomi %s : erreur inattendue du client (%s)", p.id, type(e).__name__)
+            logger.error("Paiement lomi %s : création refusée (%s)", ident, e)
+            raise e
+        logger.error("Paiement lomi %s : erreur inattendue du client (%s)", ident, type(e).__name__)
         raise lomi.LomiError("création du paiement impossible") from None
     p.provider_session_id = res["session_id"]
     p.checkout_url = res["url"]

@@ -1,11 +1,17 @@
 """Logique de paiement neutre : démarrer, appliquer, traiter une relecture."""
+import hashlib
+import hmac
+import json
+import time
 import uuid
 from datetime import datetime, timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from saas import billing, lomi, models, paiement
+from saas.app import create_app
 from saas.db import Base, make_engine
 
 MAINTENANT = datetime(2026, 10, 26, 12, 0, 0)
@@ -56,6 +62,15 @@ def _paiement(s, tenant, kind, plan="", addons=None, amount=None, status="pendin
     s.add(p)
     s.commit()
     return p
+
+
+def _envoyer(s, alertes):
+    """Aucune alerte ne part avant le commit de l'appelant ; envoyer_alertes les expédie."""
+    assert alertes == [], "alerte envoyée avant le commit"
+    s.commit()
+    assert paiement.envoyer_alertes(s) == len(alertes)
+    assert paiement.envoyer_alertes(s) == 0  # file vidée
+    return alertes
 
 
 def _lecture(p, **k):
@@ -162,7 +177,7 @@ def test_abonnement_plan_inconnu_est_anomalie(sf, alertes):
     p = _paiement(s, t, "subscription", plan="platine", amount=24900)
     assert paiement.appliquer(s, p, MAINTENANT) == "anomalie"
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert p.status == "anomalie" and len(alertes) == 1
+    assert p.status == "anomalie" and len(_envoyer(s, alertes)) == 1
 
 
 def test_montee_en_gamme_applique_le_plan(sf):
@@ -197,7 +212,7 @@ def test_montee_en_gamme_obsolete_est_anomalie_et_n_applique_rien(sf, alertes, s
     assert (sub.plan, sub.status, sub.current_period_end) == (plan_actuel, statut, fin)
     assert t.plan == plan_actuel
     assert p.status == "anomalie"
-    assert len(alertes) == 1
+    assert len(_envoyer(s, alertes)) == 1
     assert "Chez Awa" in alertes[0] and "25000" in alertes[0] and "upgrade" in alertes[0]
 
 
@@ -212,7 +227,7 @@ def test_option_deja_incluse_est_deja_inclus(sf, alertes, plan_actuel, options, 
     assert paiement.appliquer(s, p, MAINTENANT) == "deja_inclus"
     assert s.get(models.Subscription, t.id).addons == options
     assert p.status == "deja_inclus"
-    assert len(alertes) == 1 and "Chez Awa" in alertes[0] and str(p.amount) in alertes[0]
+    assert len(_envoyer(s, alertes)) == 1 and "Chez Awa" in alertes[0] and str(p.amount) in alertes[0]
 
 
 @pytest.mark.parametrize("statut, options", [
@@ -227,7 +242,7 @@ def test_option_sans_abonnement_actif_ou_invalide_est_anomalie(sf, alertes, stat
     p = _paiement(s, t, "addon", addons=options)
     assert paiement.appliquer(s, p, MAINTENANT) == "anomalie"
     assert s.get(models.Subscription, t.id).addons == []
-    assert p.status == "anomalie" and len(alertes) == 1
+    assert p.status == "anomalie" and len(_envoyer(s, alertes)) == 1
 
 
 def test_option_ajoutee_et_modele_avance_change_le_modele(sf):
@@ -247,7 +262,7 @@ def test_genre_inconnu_est_anomalie(sf, alertes):
     t = _etablissement(s, statut="active", plan="pro", fin=MAINTENANT + timedelta(days=9))
     p = _paiement(s, t, "renew", plan="pro")
     assert paiement.appliquer(s, p, MAINTENANT) == "anomalie"
-    assert p.status == "anomalie" and len(alertes) == 1
+    assert p.status == "anomalie" and len(_envoyer(s, alertes)) == 1
 
 
 def test_intention_explicite_prime_sur_la_ligne(sf):
@@ -292,7 +307,7 @@ def test_lecture_montant_different_est_anomalie(sf, alertes, champ, valeur):
     assert paiement.traiter_lecture(s, p, _lecture(p, **{champ: valeur}), MAINTENANT) == "anomalie"
     assert p.status == "anomalie" and p.provider_tx_id is None
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert len(alertes) == 1 and "Chez Awa" in alertes[0] and "28900" in alertes[0]
+    assert len(_envoyer(s, alertes)) == 1 and "Chez Awa" in alertes[0] and "28900" in alertes[0]
 
 
 @pytest.mark.parametrize("devise", ["EUR", "xof", "", None])
@@ -303,7 +318,7 @@ def test_lecture_devise_differente_est_anomalie(sf, alertes, devise):
     assert paiement.traiter_lecture(s, p, _lecture(p, devise=devise), MAINTENANT) == "anomalie"
     assert p.status == "anomalie"
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert len(alertes) == 1
+    assert len(_envoyer(s, alertes)) == 1
 
 
 @pytest.mark.parametrize("ref", ["autre", "", None])
@@ -314,7 +329,7 @@ def test_lecture_reference_differente_est_anomalie(sf, alertes, ref):
     assert paiement.traiter_lecture(s, p, _lecture(p, ref=ref), MAINTENANT) == "anomalie"
     assert p.status == "anomalie"
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert len(alertes) == 1
+    assert len(_envoyer(s, alertes)) == 1
 
 
 def test_lecture_ligne_sans_reference_ni_montant_n_active_jamais(sf, alertes):
@@ -336,7 +351,7 @@ def test_lecture_held_n_active_pas(sf, alertes, statut):
     assert paiement.traiter_lecture(s, p, _lecture(p, statut=statut), MAINTENANT) == "attente"
     assert p.status == "pending" and p.provider_tx_id is None
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert alertes == []
+    assert _envoyer(s, alertes) == []
 
 
 @pytest.mark.parametrize("statut, alerte", [("failed", False), ("expired", False), ("refunded", True)])
@@ -347,7 +362,7 @@ def test_lecture_echec_expire_rembourse_ferme_la_ligne(sf, alertes, statut, aler
     assert paiement.traiter_lecture(s, p, _lecture(p, statut=statut), MAINTENANT) == statut
     assert p.status == statut
     assert s.get(models.Subscription, t.id).status == "trial"
-    assert len(alertes) == (1 if alerte else 0)
+    assert len(_envoyer(s, alertes)) == (1 if alerte else 0)
 
 
 def test_lecture_completed_active_et_note_la_transaction(sf):
@@ -434,3 +449,185 @@ def test_alerte_qui_echoue_ne_remonte_pas(monkeypatch):
 
     monkeypatch.setattr(paiement.telegram, "envoyer", en_panne)
     assert paiement.alerter("Paiement à vérifier") is None
+
+
+# --- relecture de revue : cas limites --------------------------------------
+
+def test_appliquer_deux_fois_la_meme_ligne_n_applique_qu_une_fois(sf, alertes):
+    s = sf()
+    fin = MAINTENANT + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="essentiel", fin=fin)
+    p = _paiement(s, t, "subscription", plan="essentiel")
+    assert paiement.appliquer(s, p, MAINTENANT) == "completed"
+    assert paiement.appliquer(s, p, MAINTENANT) == "completed"
+    assert s.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+
+    o = _paiement(s, t, "addon", addons=["booking"])
+    assert paiement.appliquer(s, o, MAINTENANT) == "completed"
+    assert paiement.appliquer(s, o, MAINTENANT) == "completed"
+    assert s.get(models.Subscription, t.id).addons == ["booking"]
+
+    a = _paiement(s, t, "upgrade", plan="essentiel")  # obsolète : même plan
+    assert paiement.appliquer(s, a, MAINTENANT) == "anomalie"
+    assert paiement.appliquer(s, a, MAINTENANT) == "anomalie"
+    assert len(_envoyer(s, alertes)) == 1
+
+
+def test_montee_en_gamme_depuis_un_plan_inconnu_est_appliquee(sf):
+    # Ancien plan retiré de la grille : son prix vaut 0, la route a fait payer le
+    # plan cible en entier ; la montée en gamme s'applique.
+    s = sf()
+    fin = MAINTENANT + timedelta(days=12)
+    t = _etablissement(s, statut="active", plan="ancien_plan", fin=fin)
+    p = _paiement(s, t, "upgrade", plan="pro", amount=billing.PLANS["pro"]["price"])
+    assert paiement.appliquer(s, p, MAINTENANT) == "completed"
+    sub = s.get(models.Subscription, t.id)
+    assert (sub.plan, sub.current_period_end) == ("pro", fin)
+
+
+def test_abonnement_actif_dont_l_echeance_est_passee_repart_de_maintenant(sf):
+    # Échéance dépassée mais la supervision n'a pas encore expiré la ligne.
+    s = sf()
+    t = _etablissement(s, statut="active", plan="pro", fin=MAINTENANT - timedelta(days=2))
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.appliquer(s, p, MAINTENANT) == "completed"
+    assert s.get(models.Subscription, t.id).current_period_end == MAINTENANT + PERIODE
+
+
+def test_renouvellement_lomi_prolonge_une_seule_fois(sf):
+    s = sf()
+    fin = MAINTENANT + timedelta(days=7)
+    t = _etablissement(s, statut="active", plan="pro", fin=fin)
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "completed"
+    s.commit()
+    assert s.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT + timedelta(minutes=3)) == "deja_traite"
+    assert s.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+
+
+def test_sans_prolongation_l_echeance_repart_de_maintenant(sf):
+    # Règle historique GeniusPay : maintenant + période, quelle que soit l'échéance.
+    s = sf()
+    t = _etablissement(s, statut="active", plan="pro", fin=MAINTENANT + timedelta(days=7))
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.appliquer(s, p, MAINTENANT, prolonger=False) == "completed"
+    assert s.get(models.Subscription, t.id).current_period_end == MAINTENANT + PERIODE
+
+
+def test_transaction_annulee_n_envoie_aucune_alerte(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, p, _lecture(p, montant=1), MAINTENANT) == "anomalie"
+    assert alertes == []  # en file, pas encore partie
+    s.rollback()
+    assert paiement.envoyer_alertes(s) == 0
+    assert alertes == []
+    # La session resservie ne traîne pas d'alerte fantôme.
+    q = _paiement(s, t, "upgrade", plan="essentiel")
+    assert paiement.appliquer(s, q, MAINTENANT) == "anomalie"
+    assert len(_envoyer(s, alertes)) == 1
+
+
+def test_envoyer_alertes_ne_leve_jamais(sf, monkeypatch):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "upgrade", plan="pro")
+    assert paiement.appliquer(s, p, MAINTENANT) == "anomalie"
+    s.commit()
+
+    def en_panne(*a, **k):
+        raise RuntimeError("telegram en panne")
+
+    monkeypatch.setattr(paiement.telegram, "envoyer", en_panne)
+    assert paiement.envoyer_alertes(s) == 1
+    assert paiement.envoyer_alertes(s) == 0
+
+
+def test_alerte_n_affiche_jamais_none(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="expired", plan="pro")
+    # Ligne transitoire (webhook GeniusPay sans ligne) : montant jamais renseigné.
+    cible = models.Payment(tenant_id=t.id, provider="geniuspay")
+    assert paiement.appliquer(s, cible, MAINTENANT, intent={"kind": "upgrade", "plan": "business"}) == "anomalie"
+    # Relecture sans montant ni devise.
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, p, _lecture(p, montant=None, devise=None), MAINTENANT) == "anomalie"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 2
+    assert "montant inconnu" in textes[0]
+    for texte in textes:
+        assert "None" not in texte
+
+
+def test_demarrer_commit_de_nettoyage_en_echec_remonte_lomi_error(sf_fichier, monkeypatch):
+    sf = sf_fichier
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+
+    def commit_en_panne():
+        raise RuntimeError("base indisponible")
+
+    def faux_checkout(*a, **k):
+        monkeypatch.setattr(s, "commit", commit_en_panne)  # la base tombe pendant l'appel
+        raise lomi.LomiError("lomi injoignable (Timeout)")
+
+    monkeypatch.setattr(paiement.lomi, "create_checkout", faux_checkout)
+    with pytest.raises(lomi.LomiError):
+        paiement.demarrer(s, t, "subscription", "pro", [], 24900, "Abonnement Wapy Pro", "https://wapy.pro")
+    # La ligne validée avant l'appel reste en attente (le rattrapage la fermera).
+    assert sf().query(models.Payment).one().status == "pending"
+
+
+# --- webhook GeniusPay (secours) ---------------------------------------------
+
+def _geniuspay(c, ref, meta):
+    corps = json.dumps({"event": "payment.success", "data": {"reference": ref, "metadata": meta}})
+    ts = str(int(time.time()))
+    sig = hmac.new(b"whsec_op", f"{ts}.{corps}".encode(), hashlib.sha256).hexdigest()
+    return c.post("/webhook/geniuspay", content=corps,
+                  headers={"X-Webhook-Signature": sig, "X-Webhook-Timestamp": ts})
+
+
+def test_geniuspay_rejeu_d_une_anomalie_n_applique_rien(sf, alertes, monkeypatch):
+    monkeypatch.setenv("GENIUSPAY_WEBHOOK_SECRET", "whsec_op")
+    c = TestClient(create_app(session_factory=sf))
+    s = sf()
+    t = _etablissement(s, statut="expired", plan="pro", fin=MAINTENANT - timedelta(days=1))
+    s.add(models.Payment(tenant_id=t.id, provider="geniuspay", reference="R-up", amount=25000, status="pending"))
+    s.commit()
+    meta = {"tenant_id": t.id, "plan": "business", "kind": "upgrade"}
+
+    # Montée en gamme payée alors que l'abonnement était échu : anomalie, une alerte.
+    assert _geniuspay(c, "R-up", meta).json() == {"status": "ok"}
+    s.expire_all()
+    assert s.query(models.Payment).filter_by(reference="R-up").one().status == "anomalie"
+    assert len(alertes) == 1
+
+    # L'abonnement est renouvelé entre-temps, puis GeniusPay relivre la notification.
+    sub = s.get(models.Subscription, t.id)
+    sub.status, sub.current_period_end = "active", datetime.utcnow() + timedelta(days=30)
+    s.commit()
+    assert _geniuspay(c, "R-up", meta).json() == {"status": "already-processed"}
+    s.expire_all()
+    assert s.get(models.Subscription, t.id).plan == "pro"
+    assert len(alertes) == 1
+
+
+def test_geniuspay_trois_livraisons_sans_ligne_n_allongent_pas_la_periode(sf, monkeypatch):
+    monkeypatch.setenv("GENIUSPAY_WEBHOOK_SECRET", "whsec_op")
+    c = TestClient(create_app(session_factory=sf))
+    s = sf()
+    t = _etablissement(s, statut="active", plan="pro", fin=datetime.utcnow() + timedelta(days=10))
+    meta = {"tenant_id": t.id, "plan": "pro", "addons": [], "kind": "subscription"}
+    fins = []
+    for _ in range(3):
+        assert _geniuspay(c, "GP-INCONNUE", meta).json() == {"status": "ok"}
+        s.expire_all()
+        fins.append(s.get(models.Subscription, t.id).current_period_end)
+    # Règle historique : maintenant + 30 jours à chaque livraison, jamais +60 ni +90.
+    attendu = datetime.utcnow() + PERIODE
+    for fin in fins:
+        assert abs((fin - attendu).total_seconds()) < 60
+    assert s.query(models.Payment).count() == 0

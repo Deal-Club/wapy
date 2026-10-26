@@ -1,4 +1,6 @@
 """Choix du fournisseur de facturation (lomi par défaut, GeniusPay en secours)."""
+import logging
+
 import pytest
 
 from saas import billing
@@ -64,3 +66,50 @@ def test_billing_enabled_suit_le_fournisseur_actif(monkeypatch):
     monkeypatch.setenv("BILLING_PROVIDER", "lomi")
     monkeypatch.setenv("LOMI_ENV", "live")
     assert not billing.billing_enabled()
+
+
+@pytest.fixture
+def journal():
+    """Messages de `wapy.saas`, captés sur le logger lui-même : `app.py` coupe la
+    propagation de « wapy » vers la racine, ce qui aveugle `caplog`."""
+    lignes = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lignes.append(record.getMessage())
+
+    lg = logging.getLogger("wapy.saas")
+    h, niveau = _H(), lg.level
+    lg.addHandler(h)
+    lg.setLevel(logging.INFO)
+    yield lignes
+    lg.removeHandler(h)
+    lg.setLevel(niveau)
+
+
+def test_valeur_inconnue_journalisee_une_seule_fois(monkeypatch, journal):
+    monkeypatch.setattr(billing, "_DEJA_SIGNALE", set())
+    monkeypatch.setenv("BILLING_PROVIDER", "stripe")
+    for _ in range(3):
+        assert billing.provider_actif() == "geniuspay"
+        billing.billing_enabled()
+    msgs = list(journal)
+    assert len(msgs) == 1 and "BILLING_PROVIDER" in msgs[0]
+
+
+def test_cles_lomi_incoherentes_journalisees_une_seule_fois(monkeypatch, journal):
+    monkeypatch.setattr(billing, "_DEJA_SIGNALE", set())
+    _lomi_configure(monkeypatch)
+    monkeypatch.setenv("LOMI_ENV", "live")  # clé de test en live : lomi refusé
+    for _ in range(3):
+        assert billing.provider_actif() == "geniuspay"
+    msgs = list(journal)
+    assert len(msgs) == 1 and "lomi" in msgs[0].lower()
+    assert "lomi_sk_test_abc" not in msgs[0]  # jamais la clé dans le journal
+    # Sans aucune clé lomi : rien à signaler.
+    monkeypatch.setattr(billing, "_DEJA_SIGNALE", set())
+    journal.clear()
+    for nom in ("LOMI_SECRET_KEY", "LOMI_WEBHOOK_SECRET"):
+        monkeypatch.delenv(nom)
+    assert billing.provider_actif() == "geniuspay"
+    assert journal == []

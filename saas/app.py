@@ -1397,7 +1397,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         kind = meta.get("kind")
         if event == "payment.success" and kind in ("subscription", "upgrade", "addon"):
             # 3) Idempotence : ne pas rejouer un webhook déjà traité
-            if pay and pay.status == "completed":
+            # (ligne déjà tranchée : completed, mais aussi anomalie / deja_inclus,
+            # qu'une relivraison ne doit jamais rejuger après coup)
+            if pay and pay.status in paiement.TRANCHES:
                 return {"status": "already-processed"}
             tid = int(meta.get("tenant_id") or (pay.tenant_id if pay else 0) or 0)
             tenant = s.get(models.Tenant, tid) if tid else None
@@ -1410,8 +1412,11 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 # transitoire qui n'est pas ajoutée à la session (rien d'écrit en plus).
                 cible = pay if pay is not None else models.Payment(
                     tenant_id=tid, provider="geniuspay", reference=ref)
-                paiement.appliquer(s, cible, intent=intent)
+                # prolonger=False : règle historique (maintenant + période), seule
+                # garde contre une relivraison quand aucune ligne ne la détecte.
+                paiement.appliquer(s, cible, intent=intent, prolonger=False)
                 s.commit()
+                paiement.envoyer_alertes(s)
         elif event in ("payment.failed", "payment.cancelled", "payment.refunded") and pay:
             pay.status = event.split(".")[1]
             s.commit()

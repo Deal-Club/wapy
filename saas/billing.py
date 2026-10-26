@@ -249,6 +249,15 @@ def operator_webhook_secret() -> str:
 
 
 FOURNISSEURS = ("lomi", "geniuspay")
+# Mauvaises configurations déjà journalisées : une fois par processus, pas à
+# chaque affichage du tableau de bord.
+_DEJA_SIGNALE: set = set()
+
+
+def _signaler_une_fois(cle: str, message: str, *args) -> None:
+    if cle not in _DEJA_SIGNALE:
+        _DEJA_SIGNALE.add(cle)
+        logger.warning(message, *args)
 
 
 def provider_actif() -> str:
@@ -261,8 +270,13 @@ def provider_actif() -> str:
     if choix in FOURNISSEURS:
         return choix
     if choix:
-        logger.warning("BILLING_PROVIDER inconnu (%r) : choix par défaut", choix[:20])
-    return "lomi" if lomi.configure() else "geniuspay"
+        _signaler_une_fois("provider", "BILLING_PROVIDER inconnu (%r) : choix par défaut", choix[:20])
+    if lomi.configure():
+        return "lomi"
+    if os.environ.get("LOMI_SECRET_KEY", "").strip() or os.environ.get("LOMI_WEBHOOK_SECRET", "").strip():
+        _signaler_une_fois("lomi", "Clés lomi présentes mais configuration incohérente "
+                                   "(clé, secret de webhook ou LOMI_ENV) : facturation sur GeniusPay")
+    return "geniuspay"
 
 
 def billing_enabled() -> bool:
