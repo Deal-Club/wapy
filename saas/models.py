@@ -538,7 +538,7 @@ class Subscription(Base):
 
 
 class Payment(Base):
-    """Paiement GeniusPay (abonnement) initié depuis le dashboard, suivi via webhook."""
+    """Paiement d'abonnement (GeniusPay, puis lomi.) initié depuis le dashboard, suivi via webhook."""
     __tablename__ = "payments"
     id = Column(Integer, primary_key=True)
     tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
@@ -546,9 +546,26 @@ class Payment(Base):
     reference = Column(String(120), default="", index=True)
     amount = Column(Integer, default=0)
     currency = Column(String(10), default="XOF")
-    status = Column(String(30), default="pending")  # pending|completed|failed|cancelled|refunded
+    # pending|completed|failed|cancelled|refunded|expired|anomalie|deja_inclus
+    status = Column(String(30), default="pending")
     description = Column(Text, default="")
     checkout_url = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    provider = Column(String(20), default="geniuspay", nullable=False)
+    kind = Column(String(20), default="")  # intention : upgrade | renew | addon...
+    plan = Column(String(40), default="")
+    addons = Column(JSON, default=list)
+    wapy_ref = Column(String(120), unique=True, nullable=True)  # notre référence, renvoyée par le webhook
+    provider_tx_id = Column(String(120), unique=True, nullable=True)  # id de transaction chez le fournisseur
+    provider_session_id = Column(String(120), unique=True, nullable=True)  # id de session de paiement (checkout)
+
+
+class WebhookEvent(Base):
+    """Événement de webhook déjà traité : l'id unique rend le rejeu inoffensif."""
+    __tablename__ = "webhook_events"
+    id = Column(String(120), primary_key=True)
+    provider = Column(String(20), default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 

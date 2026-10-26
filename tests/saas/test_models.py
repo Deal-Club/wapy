@@ -34,3 +34,68 @@ def test_tenant_scoped_config_isolation():
     t1_items = s.query(models.MenuItem).filter_by(tenant_id=t1.id).all()
     assert len(t1_items) == 1
     assert t1_items[0].plat == "Riz au gras"
+
+
+def _tenant(s):
+    t = models.Tenant(name="Pay")
+    s.add(t)
+    s.flush()
+    return t
+
+
+def test_payment_porte_le_fournisseur_et_l_intention():
+    s = _session()
+    t = _tenant(s)
+    s.add(models.Payment(
+        tenant_id=t.id, provider="lomi", kind="upgrade", plan="pro",
+        addons=["tiktok"], wapy_ref="w1", provider_tx_id="tx1", status="anomalie",
+    ))
+    s.commit()
+    p = s.query(models.Payment).one()
+    assert (p.provider, p.kind, p.plan, p.addons) == ("lomi", "upgrade", "pro", ["tiktok"])
+    assert p.status == "anomalie"
+    assert p.updated_at is not None
+    s.add(models.Payment(tenant_id=t.id))
+    s.commit()
+    assert s.query(models.Payment).filter_by(wapy_ref=None).one().provider == "geniuspay"
+
+
+def _doublon(champ):
+    import pytest
+    from sqlalchemy.exc import IntegrityError
+    s = _session()
+    t = _tenant(s)
+    s.add(models.Payment(tenant_id=t.id, **{champ: "x"}))
+    s.add(models.Payment(tenant_id=t.id, **{champ: "x"}))
+    with pytest.raises(IntegrityError):
+        s.commit()
+
+
+def test_wapy_ref_est_unique():
+    _doublon("wapy_ref")
+    s = _session()
+    t = _tenant(s)
+    s.add_all([models.Payment(tenant_id=t.id), models.Payment(tenant_id=t.id)])
+    s.commit()  # plusieurs NULL passent
+
+
+def test_provider_tx_id_est_unique():
+    _doublon("provider_tx_id")
+
+
+def test_provider_session_id_est_unique_et_accepte_plusieurs_null():
+    _doublon("provider_session_id")
+    s = _session()
+    t = _tenant(s)
+    s.add_all([models.Payment(tenant_id=t.id), models.Payment(tenant_id=t.id)])
+    s.commit()
+
+
+def test_evenement_deja_vu_est_refuse():
+    import pytest
+    from sqlalchemy.exc import IntegrityError
+    s = _session()
+    s.add(models.WebhookEvent(id="evt1", provider="lomi"))
+    s.add(models.WebhookEvent(id="evt1", provider="lomi"))
+    with pytest.raises(IntegrityError):
+        s.commit()
