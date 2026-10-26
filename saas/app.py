@@ -1442,6 +1442,11 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     # idempotent. Traitement synchrone (lomi coupe à ~4 s) : une seule relecture,
     # à délai court ; 500 quand il faut que lomi rejoue, 200 sinon.
     _EVENEMENTS_LOMI = ("PAYMENT_SUCCEEDED", "PAYMENT_FAILED")
+    _SIGNALES_LOMI = ("REFUND_", "DISPUTE_")  # signalés à l'opérateur, jamais traités
+    _CORPS_MAX_LOMI = 1024 * 1024  # 1 Mio
+    # Relecture qui ne permet pas de conclure : rien n'est noté, lomi rejouera
+    # (et le rattrapage relira la ligne, restée `pending`).
+    _ISSUES_A_REJOUER = ("verrouille", "attente", "indetermine")
 
     def _cle_evenement(event_id: str) -> str:
         """Clé de `webhook_events` (120 caractères au plus) : un id plus long est condensé."""
@@ -1450,24 +1455,28 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         import hashlib
         return "lomi:" + hashlib.sha256(event_id.encode()).hexdigest()
 
-    def _alerte_lomi(titre: str, ids: dict) -> None:
-        """Alerte immédiate (rien à valider) : identifiants seulement, échappés pour le HTML."""
-        from saas import paiement
+    def _e(v) -> str:
+        return telegram._echapper((v or "?")[:120])
 
-        def e(v):
-            return telegram._echapper((v or "?")[:120])
+    _FIN_ALERTE_LOMI = "Rien n'a été appliqué : vérifier dans le tableau de bord lomi."
 
-        paiement.alerter(
-            f"⚠️ <b>Paiement lomi {titre}</b>\n"
-            f"Événement : {e(ids['event'])} ({e(ids['event_id'])})\n"
-            f"Réf. : {e(ids['ref'])} · session : {e(ids['session_id'])} · transaction : {e(ids['tx_id'])}\n"
-            "Rien n'a été appliqué : vérifier dans le tableau de bord lomi."
+    def _texte_lomi(titre: str, ids: dict, entete: str = "", fin: str = _FIN_ALERTE_LOMI) -> str:
+        """Texte d'alerte : identifiants seulement (jamais de secret ni de corps), échappés."""
+        return (
+            f"⚠️ <b>{titre}</b>\n{entete}"
+            f"Événement : {_e(ids['event'])} ({_e(ids['event_id'])})\n"
+            f"Réf. : {_e(ids['ref'])} · session : {_e(ids['session_id'])} · transaction : {_e(ids['tx_id'])}\n"
+            f"{fin}"
         )
+
+    def _alerte_lomi(titre: str, ids: dict) -> None:
+        """Alerte immédiate : rien n'est validé dans ces cas-là, rien à attendre."""
+        from saas import paiement
+        paiement.alerter(_texte_lomi(f"Paiement lomi {titre}", ids))
 
     def _webhook_lomi(s, raw: bytes, signature: str, horodatage: str) -> dict:
         import json as _json
 
-        from sqlalchemy import update
         from sqlalchemy.exc import IntegrityError
 
         from saas import lomi, paiement
@@ -1490,7 +1499,8 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         # Type d'événement lu dans le corps signé, jamais dans l'en-tête X-Lomi-Event.
         ids = lomi.extraire_identifiants(enveloppe)
         evenement = ids["event"].strip().upper()
-        if evenement not in _EVENEMENTS_LOMI:
+        signale = evenement.startswith(_SIGNALES_LOMI)
+        if evenement not in _EVENEMENTS_LOMI and not signale:
             logger.info("Webhook lomi : événement %s ignoré (id %s)",
                         evenement[:60] or "?", ids["event_id"][:120] or "?")
             return {"received": True}
@@ -1510,25 +1520,43 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                     break
         if pay is not None and ids["ref"] and pay.wapy_ref != ids["ref"]:
             pay = None  # identifiants contradictoires : jamais de rapprochement au hasard
-        if pay is None:
+        ident = pay.id if pay is not None else None
+
+        if signale:
+            # Remboursement, litige : aucun changement d'état, l'opérateur décide.
+            logger.warning("Webhook lomi : %s reçu (paiement %s)", evenement[:60], ident or "non rapproché")
+            paiement.alerter_apres_commit(s, _texte_lomi(
+                f"lomi : {_e(evenement)}", ids,
+                entete=f"Paiement n°{ident}\n" if ident else "Paiement non rapproché\n",
+                fin="À traiter à la main : aucun changement automatique."))
+        elif pay is None:
             logger.warning("Webhook lomi : %s non rapproché (événement %s)", evenement, cle or "?")
             _alerte_lomi("non rapproché", ids)
             return {"received": True}
-        ident = pay.id
-
-        if evenement == "PAYMENT_SUCCEEDED":
+        elif evenement == "PAYMENT_SUCCEEDED":
             if pay.status in paiement.TRANCHES:
                 issue = "deja_traite"  # ligne déjà tranchée : ni relecture ni nouvelle application
+                if ids["tx_id"] and pay.provider_tx_id and ids["tx_id"] != pay.provider_tx_id:
+                    logger.warning("Webhook lomi : paiement %s déjà traité, autre transaction signalée", ident)
+                    paiement.alerter_apres_commit(s, _texte_lomi(
+                        "Paiement lomi : double débit possible", ids,
+                        entete=(f"Paiement n°{ident} déjà traité avec la transaction "
+                                f"{_e(pay.provider_tx_id)} ; lomi en signale une autre.\n"),
+                        fin="Vérifier dans le tableau de bord lomi et rembourser si besoin."))
             else:
-                # 5) Jamais de confiance à la notification : relecture chez lomi.
-                tx = ids["tx_id"] or pay.provider_tx_id or ""
-                sess = "" if tx else (pay.provider_session_id or ids["session_id"])
+                # 5) Jamais de confiance à la notification : relecture chez lomi, d'abord
+                # par la session de la ligne (issue de NOTRE création, elle porte nos
+                # métadonnées) ; la transaction seulement si la ligne n'a pas de session.
+                sess = pay.provider_session_id or ""
+                tx = "" if sess else (ids["tx_id"] or pay.provider_tx_id or "")
+                if not sess and not tx:
+                    sess = ids["session_id"]  # dernier recours : la relecture est vérifiée
                 if not tx and not sess:
                     logger.warning("Webhook lomi : paiement %s sans identifiant lomi à relire", ident)
                     _alerte_lomi("invérifiable (aucun identifiant à relire)", ids)
                     return {"received": True}
                 try:
-                    lecture = lomi.lire_paiement(tx_id=tx) if tx else lomi.lire_paiement(session_id=sess)
+                    lecture = lomi.lire_paiement(session_id=sess) if sess else lomi.lire_paiement(tx_id=tx)
                 except lomi.LomiError as e:
                     # Événement non enregistré : lomi rejouera.
                     logger.error("Webhook lomi : relecture du paiement %s impossible (%s)", ident, e)
@@ -1536,24 +1564,21 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 # Écritures différées jusqu'au commit : un conflit d'unicité y est traité.
                 with s.no_autoflush:
                     issue = paiement.traiter_lecture(s, pay, lecture)
-                if issue == "verrouille":
-                    # Un autre traitement tient la ligne. Noter l'événement ici pourrait
-                    # faire échouer, par unicité, le commit de celui qui active : lomi rejouera.
+                if issue in _ISSUES_A_REJOUER:
+                    # Rien de conclu (ligne tenue ailleurs, paiement pas encore visible
+                    # `completed`, relecture incomplète) : ne PAS noter l'événement. Un
+                    # événement noté ici pourrait aussi faire échouer, par unicité, le
+                    # commit de la livraison qui active. lomi rejouera.
                     s.rollback()
-                    raise HTTPException(status_code=500, detail="Paiement en cours de traitement")
+                    paiement.envoyer_alertes(s)  # seules les alertes hors transaction subsistent
+                    logger.warning("Webhook lomi : paiement %s, issue %s : à rejouer", ident, issue)
+                    raise HTTPException(status_code=500, detail="Paiement non confirmé, à rejouer")
             logger.info("Webhook lomi : paiement %s, issue %s", ident, issue)
         else:
-            # PAYMENT_FAILED : seule une ligne en attente se ferme, jamais une issue
-            # définitive. Mise à jour conditionnelle : sous un traitement concurrent,
-            # c'est la base qui relit le statut, pas la copie en mémoire.
-            fermees = s.execute(
-                update(models.Payment)
-                .where(models.Payment.id == ident, models.Payment.status == "pending")
-                .values(status="failed")
-                .execution_options(synchronize_session=False)
-            ).rowcount
-            logger.info("Webhook lomi : échec signalé pour le paiement %s (%s)",
-                        ident, "ligne fermée" if fermees else "statut conservé")
+            # PAYMENT_FAILED : une tentative a échoué, rien n'est écrit sur la ligne. Elle
+            # reste `pending` : une nouvelle tentative peut aboutir, et le rattrapage la
+            # fermera d'après une relecture.
+            logger.info("Webhook lomi : échec signalé pour le paiement %s, ligne laissée en attente", ident)
 
         # 6) Événement noté dans la MÊME transaction que l'issue.
         if cle:
@@ -1562,6 +1587,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             s.commit()
         except IntegrityError:
             s.rollback()  # vide aussi la file d'alertes de la transaction annulée
+            paiement.envoyer_alertes(s)  # seules les alertes hors transaction subsistent
             if cle and s.get(models.WebhookEvent, cle) is not None:
                 logger.info("Webhook lomi : événement %s traité en parallèle", cle)
                 return {"received": True}
@@ -1575,7 +1601,18 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
 
     @app.post("/webhook/lomi")
     async def lomi_webhook(request: Request, s=Depends(db)):
-        raw = await request.body()  # octets bruts : la signature porte sur eux
+        # Taille bornée AVANT tout calcul de signature, sans tout charger en mémoire :
+        # longueur annoncée, puis longueur réelle (envoi par morceaux, sans en-tête).
+        annoncee = request.headers.get("content-length") or ""
+        if annoncee.isdigit() and int(annoncee) > _CORPS_MAX_LOMI:
+            raise HTTPException(status_code=413, detail="Payload too large")
+        morceaux, taille = [], 0
+        async for morceau in request.stream():
+            taille += len(morceau)
+            if taille > _CORPS_MAX_LOMI:
+                raise HTTPException(status_code=413, detail="Payload too large")
+            morceaux.append(morceau)
+        raw = b"".join(morceaux)  # octets bruts : la signature porte sur eux
         # Relecture HTTP et base hors de la boucle d'événements.
         return await run_in_threadpool(
             _webhook_lomi, s, raw,

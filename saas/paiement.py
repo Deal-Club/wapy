@@ -15,6 +15,10 @@ la même transaction de base. Elles n'envoient rien non plus : leurs alertes
 attendent dans la session, et l'appelant appelle `envoyer_alertes(s)` APRÈS son
 commit — jamais d'appel réseau pendant que la ligne est verrouillée, jamais
 d'alerte pour une transaction annulée (la file est vidée au rollback).
+
+Exception : l'alerte d'une relecture incomplète (`indetermine`) décrit un fait
+observé chez lomi, pas une écriture ; elle survit au rollback (l'appelant annule
+alors sa transaction, puis appelle `envoyer_alertes(s)`).
 """
 import logging
 import uuid
@@ -29,8 +33,12 @@ logger = logging.getLogger("wapy.saas")
 # Issues définitives : une ligne qui les porte n'est plus jamais rejugée.
 TRANCHES = ("completed", "anomalie", "deja_inclus")
 
-_FILE = "alertes_paiement"
+_FILE = "alertes_paiement"  # [(texte, durable)] dans l'ordre d'émission
 _ECOUTE = "alertes_paiement_ecoute"
+
+# Paiements déjà signalés pour une relecture incomplète : une alerte par paiement
+# et par processus, même si lomi rejoue et que le rattrapage relit chaque cycle.
+_INDETERMINES: set = set()
 
 
 def alerter(texte: str) -> None:
@@ -44,21 +52,30 @@ def alerter(texte: str) -> None:
 
 
 def _vider_file(session, transaction) -> None:
-    """Rollback : les alertes de la transaction annulée ne doivent jamais partir."""
-    session.info.pop(_FILE, None)
+    """Rollback : les alertes de la transaction annulée ne doivent jamais partir.
+    Seules restent les alertes durables (faits observés chez lomi, pas des écritures)."""
+    restantes = [a for a in session.info.pop(_FILE, None) or [] if a[1]]
+    if restantes:
+        session.info[_FILE] = restantes
 
 
-def _mettre_en_file(s, texte: str) -> None:
-    s.info.setdefault(_FILE, []).append(texte)
+def _mettre_en_file(s, texte: str, durable: bool = False) -> None:
+    s.info.setdefault(_FILE, []).append((texte, durable))
     if not s.info.get(_ECOUTE):
         event.listen(s, "after_soft_rollback", _vider_file)
         s.info[_ECOUTE] = True
 
 
+def alerter_apres_commit(s, texte: str) -> None:
+    """Met une alerte en file : elle part à `envoyer_alertes(s)`, jamais si la
+    transaction est annulée."""
+    _mettre_en_file(s, texte)
+
+
 def envoyer_alertes(s) -> int:
     """Envoie puis vide les alertes en file. À appeler après le commit. Ne lève jamais."""
     try:
-        textes = s.info.pop(_FILE, None) or []
+        textes = [texte for texte, _durable in s.info.pop(_FILE, None) or []]
     except Exception as e:
         logger.error("File d'alertes facturation illisible (%s)", type(e).__name__)
         return 0
@@ -67,7 +84,7 @@ def envoyer_alertes(s) -> int:
     return len(textes)
 
 
-def _signaler(s, payment, kind: str, issue: str, raison: str) -> None:
+def _signaler(s, payment, kind: str, issue: str, raison: str, durable: bool = False) -> None:
     tenant = s.get(models.Tenant, payment.tenant_id)
     nom = telegram._echapper(tenant.name or "") if tenant else f"établissement n°{payment.tenant_id}"
     ref = payment.wapy_ref or payment.reference or "?"
@@ -78,7 +95,7 @@ def _signaler(s, payment, kind: str, issue: str, raison: str) -> None:
         f"Type : {telegram._echapper(kind or '?')} · Montant : {montant}\n"
         f"Réf. : {telegram._echapper(ref)}\n"
         f"{raison}"
-    ))
+    ), durable=durable)
 
 
 def _refuser(s, payment, kind: str, issue: str, raison: str) -> str:
@@ -197,12 +214,29 @@ def _verrouiller(s, payment):
     ).scalar_one_or_none()
 
 
+def _indetermine(s, payment, absents: list) -> str:
+    """Relecture incomplète : rien n'est changé, l'opérateur est prévenu une fois."""
+    logger.warning("Paiement %s : relecture lomi incomplète (%s), rien d'appliqué",
+                   payment.id, ", ".join(absents))
+    if payment.id not in _INDETERMINES:
+        _INDETERMINES.add(payment.id)
+        _signaler(s, payment, payment.kind, "relecture incomplète",
+                  f"lomi n'indique pas : {', '.join(absents)}. Rien n'a été appliqué ; "
+                  "la ligne reste en attente et sera relue.", durable=True)
+    return "indetermine"
+
+
 def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None) -> str:
     """Décide d'après une relecture chez lomi (`lomi.lire_paiement`). Ne valide rien.
 
-    Issue : deja_traite | verrouille | attente | failed | expired | refunded |
-    anomalie | completed | deja_inclus. Échec fermé : seule une lecture
+    Issue : deja_traite | verrouille | attente | indetermine | failed | expired |
+    refunded | anomalie | completed | deja_inclus. Échec fermé : seule une lecture
     `completed` dont montant, devise et référence correspondent à la ligne active.
+
+    Lecture `completed` à laquelle il manque la référence, le montant ou la devise :
+    `indetermine`, rien n'est changé (la ligne reste `pending` et sera relue), une
+    seule alerte par paiement et par processus. Seule une valeur PRÉSENTE et
+    différente donne `anomalie` (issue définitive).
     """
     if payment.status in TRANCHES:
         return "deja_traite"
@@ -228,13 +262,25 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None) ->
             logger.warning("Paiement %s : statut lomi %r, aucune activation", payment.id, statut)
         return "attente"
 
-    montant = lecture.get("montant")
+    montant, devise, ref = lecture.get("montant"), lecture.get("devise"), lecture.get("ref")
+    if not payment.wapy_ref or (payment.amount or 0) <= 0:
+        # Ligne inexploitable (jamais pour une ligne ouverte par `demarrer`).
+        return _refuser(s, payment, payment.kind, "anomalie",
+                        "Ligne de paiement sans référence ou sans montant : impossible à vérifier")
+    absents = [nom for nom, present in (
+        ("référence", isinstance(ref, str) and ref != ""),
+        ("montant", type(montant) is int and montant != 0),
+        ("devise", isinstance(devise, str) and devise != ""),
+    ) if not present]
+    if absents:
+        return _indetermine(s, payment, absents)
+
     ecarts = []
-    if lecture.get("devise") != "XOF":
-        ecarts.append(f"devise lue {telegram._echapper(_texte(lecture.get('devise')) or '?')}")
-    if type(montant) is not int or (payment.amount or 0) <= 0 or montant != payment.amount:
+    if devise != "XOF":
+        ecarts.append(f"devise lue {telegram._echapper(devise)}")
+    if montant != payment.amount:
         ecarts.append(f"montant lu {_lisible(montant)} au lieu de {_lisible(payment.amount)}")
-    if not payment.wapy_ref or lecture.get("ref") != payment.wapy_ref:
+    if ref != payment.wapy_ref:
         ecarts.append("référence différente")
     if ecarts:
         return _refuser(s, payment, payment.kind, "anomalie",

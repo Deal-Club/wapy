@@ -39,6 +39,9 @@ def sf_fichier(tmp_path):
 def alertes(monkeypatch):
     envoyees = []
     monkeypatch.setattr(paiement.telegram, "envoyer", lambda texte, *a, **k: envoyees.append(texte) or True)
+    # Mémoire « une alerte par paiement et par processus » : vierge à chaque test
+    # (les bases de test réutilisent les mêmes identifiants).
+    monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
     return envoyees
 
 
@@ -296,8 +299,7 @@ def test_ligne_transitoire_n_est_jamais_ecrite(sf):
 @pytest.mark.parametrize("champ, valeur", [
     ("montant", 100),
     ("montant", 28899),
-    ("montant", "28900"),  # chaîne : pas un entier, refusé
-    ("montant", True),
+    ("montant", -28900),
 ])
 def test_lecture_montant_different_est_anomalie(sf, alertes, champ, valeur):
     s = sf()
@@ -310,7 +312,7 @@ def test_lecture_montant_different_est_anomalie(sf, alertes, champ, valeur):
     assert len(_envoyer(s, alertes)) == 1 and "Chez Awa" in alertes[0] and "28900" in alertes[0]
 
 
-@pytest.mark.parametrize("devise", ["EUR", "xof", "", None])
+@pytest.mark.parametrize("devise", ["EUR", "xof"])
 def test_lecture_devise_differente_est_anomalie(sf, alertes, devise):
     s = sf()
     t = _etablissement(s, statut="trial", plan="")
@@ -321,7 +323,7 @@ def test_lecture_devise_differente_est_anomalie(sf, alertes, devise):
     assert len(_envoyer(s, alertes)) == 1
 
 
-@pytest.mark.parametrize("ref", ["autre", "", None])
+@pytest.mark.parametrize("ref", ["autre", "x" * 32])
 def test_lecture_reference_differente_est_anomalie(sf, alertes, ref):
     s = sf()
     t = _etablissement(s, statut="trial", plan="")
@@ -330,6 +332,46 @@ def test_lecture_reference_differente_est_anomalie(sf, alertes, ref):
     assert p.status == "anomalie"
     assert s.get(models.Subscription, t.id).status == "trial"
     assert len(_envoyer(s, alertes)) == 1
+
+
+@pytest.mark.parametrize("champ, valeur", [
+    ("ref", ""), ("ref", None),
+    ("montant", 0), ("montant", None), ("montant", "28900"), ("montant", True),
+    ("devise", ""), ("devise", None),
+])
+def test_lecture_incomplete_est_indeterminee_et_alerte_une_fois(sf, alertes, champ, valeur):
+    """Un paiement payé et vérifiable ne devient jamais `anomalie` (issue définitive)
+    parce que la relecture omet un champ : la ligne reste en attente, sera relue,
+    et l'opérateur est prévenu une seule fois."""
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    for _ in range(3):
+        assert paiement.traiter_lecture(s, p, _lecture(p, **{champ: valeur}), MAINTENANT) == "indetermine"
+        assert p.status == "pending" and p.provider_tx_id is None
+        assert s.get(models.Subscription, t.id).status == "trial"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 1 and "Chez Awa" in textes[0] and "None" not in textes[0]
+    # Plus tard, une relecture complète et conforme active normalement.
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "completed"
+    assert s.get(models.Subscription, t.id).status == "active"
+
+
+def test_alerte_d_une_lecture_incomplete_survit_au_rollback(sf, alertes):
+    # Le webhook annule sa transaction (rien à valider) puis envoie : l'alerte
+    # décrit un fait observé chez lomi, elle ne dépend pas du sort de la transaction.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, p, _lecture(p, ref=""), MAINTENANT) == "indetermine"
+    s.rollback()
+    assert alertes == []
+    assert paiement.envoyer_alertes(s) == 1 and len(alertes) == 1
+    # Une alerte d'anomalie, elle, disparaît avec la transaction annulée.
+    q = _paiement(s, t, "subscription", plan="pro")
+    assert paiement.traiter_lecture(s, q, _lecture(q, montant=1), MAINTENANT) == "anomalie"
+    s.rollback()
+    assert paiement.envoyer_alertes(s) == 0 and len(alertes) == 1
 
 
 def test_lecture_ligne_sans_reference_ni_montant_n_active_jamais(sf, alertes):
@@ -553,7 +595,7 @@ def test_alerte_n_affiche_jamais_none(sf, alertes):
     assert paiement.appliquer(s, cible, MAINTENANT, intent={"kind": "upgrade", "plan": "business"}) == "anomalie"
     # Relecture sans montant ni devise.
     p = _paiement(s, t, "subscription", plan="pro")
-    assert paiement.traiter_lecture(s, p, _lecture(p, montant=None, devise=None), MAINTENANT) == "anomalie"
+    assert paiement.traiter_lecture(s, p, _lecture(p, montant=None, devise=None), MAINTENANT) == "indetermine"
     textes = _envoyer(s, alertes)
     assert len(textes) == 2
     assert "montant inconnu" in textes[0]
