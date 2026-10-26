@@ -40,6 +40,28 @@ def _mode() -> str:
     return _env("LOMI_ENV").lower() or "sandbox"
 
 
+def environnement() -> str:
+    """Environnement lomi courant (`LOMI_ENV`, « sandbox » par défaut), en minuscules.
+    Noté sur chaque paiement lomi : seul ce même environnement peut le conclure."""
+    return _mode()
+
+
+_ENVIRONNEMENTS = {"sandbox": "sandbox", "test": "sandbox", "production": "live", "live": "live"}
+
+
+def environnement_annonce(enveloppe) -> tuple:
+    """(brut, normalisé) de `lomi_environment` dans une enveloppe de webhook.
+
+    Normalisé : « sandbox », « live », ou « » (absent ou valeur inconnue : rien
+    n'est deviné). Le brut est borné à 20 caractères. Ne lève jamais."""
+    # À confirmer sur le sandbox : nom et valeurs du champ.
+    brut = enveloppe.get("lomi_environment") if isinstance(enveloppe, dict) else None
+    if not isinstance(brut, str) or not brut.strip():
+        return "", ""
+    brut = brut.strip()[:20]
+    return brut, _ENVIRONNEMENTS.get(brut.lower(), "")
+
+
 def _cle() -> str:
     return _env("LOMI_SECRET_KEY")
 

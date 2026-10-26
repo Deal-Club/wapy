@@ -50,8 +50,11 @@ def alertes(monkeypatch):
     # test réutilisent les mêmes identifiants), l'ordre des tests ne compte pas.
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
     for memoire in ("_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
-                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_AVERTIS"):
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_AVERTIS", "_NON_CONCLUS",
+                    "_CLES_ABSENTES", "_JOURNAUX_LIMITES"):
         monkeypatch.setattr(paiement, memoire, {}, raising=False)
+    for memoire in ("_ENV_SIGNALES", "_SUCCES_SIGNALES"):
+        monkeypatch.setattr(paiement, memoire, set(), raising=False)
     return envoyees
 
 
@@ -112,7 +115,7 @@ def _etablissement(s, statut="trial", plan="", addons=None, fin=None):
 
 def _paiement(s, tenant, age=timedelta(minutes=10), maintenant=MAINTENANT, kind="subscription",
               plan="pro", addons=None, amount=None, status="pending", session_id="auto",
-              tx_id=None, provider="lomi"):
+              tx_id=None, provider="lomi", environnement="sandbox"):
     if amount is None:
         amount = billing.price_for(plan, addons) if kind == "subscription" else 5000
     if session_id == "auto":
@@ -120,7 +123,7 @@ def _paiement(s, tenant, age=timedelta(minutes=10), maintenant=MAINTENANT, kind=
     p = models.Payment(tenant_id=tenant.id, provider=provider, kind=kind, plan=plan,
                        addons=list(addons or []), amount=amount, currency="XOF", status=status,
                        wapy_ref=uuid.uuid4().hex, provider_session_id=session_id,
-                       provider_tx_id=tx_id, created_at=maintenant - age)
+                       provider_tx_id=tx_id, created_at=maintenant - age, environnement=environnement)
     s.add(p)
     s.commit()
     return p
@@ -978,7 +981,7 @@ def test_fenetre_recente_ne_cache_jamais_une_ligne_toute_fraiche(sf):
     lignes = [models.Payment(tenant_id=t.id, provider="lomi", kind="subscription", plan="pro",
                              addons=[], amount=billing.price_for("pro", []), currency="XOF",
                              status="pending", wapy_ref=uuid.uuid4().hex,
-                             provider_session_id=f"cs_vieux_{i}",
+                             provider_session_id=f"cs_vieux_{i}", environnement="sandbox",
                              created_at=MAINTENANT - timedelta(minutes=10) - pas * i)
               for i in range(300)]
     s.add_all(lignes)
@@ -1000,3 +1003,32 @@ def test_relecture_qui_n_est_pas_un_dictionnaire_apres_24h_garde_la_ligne(sf, al
     assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(brut)) == dict(VIDE, gardes=1)
     assert _en_base(sf, p)[:3] == ("pending", None, "trial")
     assert len([a for a in alertes if GARDE in a]) == 1
+
+
+# --- Environnement de la ligne (C1) -------------------------------------------------
+
+@pytest.mark.parametrize("ligne, courant", [("sandbox", "live"), ("live", "sandbox"), (None, "sandbox")])
+def test_rattrapage_ligne_d_un_autre_environnement_ignoree_et_signalee_une_fois(
+        sf, alertes, monkeypatch, ligne, courant):
+    if courant == "live":
+        monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+        monkeypatch.setenv("LOMI_ENV", "live")
+        monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.example")
+    s = sf()
+    t = _etablissement(s)
+    autre = _paiement(s, t, environnement=ligne, age=timedelta(hours=30))
+    sans_id = _paiement(s, t, environnement=ligne, session_id=None, age=timedelta(hours=30))
+    bonne = _paiement(s, t, environnement=courant)
+    lire = _par_session({bonne.provider_session_id: _lecture(bonne)},
+                        defaut=AssertionError("ligne d'un autre environnement relue"))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert lire.appels == [{"session_id": bonne.provider_session_id, "tx_id": ""}]
+    for p in (autre, sans_id):  # ni activée, ni expirée, ni changée
+        assert _en_base(sf, p)[:2] == ("pending", None)
+    signalees = [a for a in alertes if "environnement" in a]
+    assert len(signalees) == 1 and f"n°{autre.id}" in signalees[0] and f"n°{sans_id.id}" in signalees[0]
+    # Cycles suivants : plus d'alerte pour ces lignes.
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=2), lecteur=lire)
+    assert len([a for a in alertes if "environnement" in a]) == 1
+    # Le webhook partage la mémoire : pas de seconde alerte pour la même ligne.
+    assert paiement.signaler_environnement(autre.id, autre.environnement) is False

@@ -27,7 +27,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from saas import billing, lomi, models, telegram
@@ -57,6 +57,9 @@ _ERREURS_SIGNALEES: dict = {}
 _ERREURS_JOURNALISEES: dict = {}
 # WARNING d'une ligne gardée en attente : (paiement, motif) -> jour.
 _AVERTIS: dict = {}
+# Lignes lomi d'un autre environnement (ou sans environnement) déjà signalées :
+# une alerte par ligne et par processus, partagée par le webhook et le rattrapage.
+_ENV_SIGNALES: set = set()
 
 
 def alerter(texte: str) -> None:
@@ -212,6 +215,39 @@ def appliquer(s, payment, now: "datetime | None" = None, intent: "dict | None" =
     return "completed"
 
 
+def environnement_conforme(payment) -> bool:
+    """Vrai si la ligne a été ouverte dans l'environnement lomi courant.
+    NULL (ligne d'avant la colonne, ou non lomi) n'est jamais conforme."""
+    return payment.environnement is not None and payment.environnement == lomi.environnement()
+
+
+def signaler_environnement(ident, env_ligne) -> bool:
+    """Ligne d'un autre environnement : alerte directe (rien n'est écrit), une fois
+    par ligne et par processus. Vrai si l'alerte vient d'être envoyée."""
+    return bool(_signaler_environnements([(ident, env_ligne)]))
+
+
+def _signaler_environnements(lignes: list) -> int:
+    """Une seule alerte pour les lignes [(id, environnement)] pas encore signalées."""
+    nouvelles = [(i, e) for i, e in lignes if i not in _ENV_SIGNALES]
+    if not nouvelles:
+        return 0
+    courant = telegram._echapper(lomi.environnement())
+    detail = "\n".join(
+        f"Paiement n°{i} : ouvert en « {telegram._echapper(e)} »" if e else
+        f"Paiement n°{i} : environnement non noté" for i, e in nouvelles[:20])
+    reste = f"\n(et {len(nouvelles) - 20} autre(s))" if len(nouvelles) > 20 else ""
+    logger.warning("Paiements lomi d'un autre environnement que %s ignorés : %s", lomi.environnement(),
+                   ", ".join(str(i) for i, _e in nouvelles[:20]))
+    alerter(
+        "⚠️ <b>Paiement lomi d'un autre environnement</b>\n"
+        f"{detail}{reste}\n"
+        f"Configuration actuelle : « {courant} ». Rien n'a été relu ni appliqué : vérifier dans le "
+        "tableau de bord lomi de l'environnement de la ligne, puis activer, rembourser ou clore à la main.")
+    _ENV_SIGNALES.update(i for i, _e in nouvelles)
+    return len(nouvelles)
+
+
 def _postgresql(s) -> bool:
     return s.get_bind().dialect.name == "postgresql"
 
@@ -360,7 +396,7 @@ def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: 
     p = models.Payment(
         tenant_id=tenant.id, provider="lomi", kind=kind, plan=plan or "",
         addons=list(addons or []), amount=amount, currency="XOF", status="pending",
-        description=titre, wapy_ref=ref,
+        description=titre, wapy_ref=ref, environnement=lomi.environnement(),
     )
     s.add(p)
     s.commit()
@@ -447,8 +483,11 @@ def _candidats(session_factory, now, limite: int) -> list:
     P = models.Payment
     s = session_factory()
     try:
+        # Lignes de l'environnement courant seulement (C1) : les autres sont
+        # signalées par `_autres_environnements`, jamais relues.
         base = (s.query(P.id, P.created_at, P.tenant_id)
-                .filter(P.provider == "lomi", P.status == "pending"))
+                .filter(P.provider == "lomi", P.status == "pending",
+                        P.environnement == lomi.environnement()))
         seuil = now - RATTRAPAGE_EXPIRATION
         demi = 5 * max(limite, 0)
         recentes = base.filter(P.created_at <= now - RATTRAPAGE_AGE_MIN, P.created_at > seuil)
@@ -462,6 +501,21 @@ def _candidats(session_factory, now, limite: int) -> list:
         return list(uniques.values())
     finally:
         _fermer(s)
+
+
+def _autres_environnements(session_factory, limite: int = 200) -> None:
+    """Signale (une fois par ligne) les lignes lomi `pending` d'un autre environnement
+    que l'environnement courant, ou sans environnement. Aucune n'est relue ni changée."""
+    P = models.Payment
+    s = session_factory()
+    try:
+        lignes = (s.query(P.id, P.environnement)
+                  .filter(P.provider == "lomi", P.status == "pending",
+                          or_(P.environnement.is_(None), P.environnement != lomi.environnement()))
+                  .order_by(P.id).limit(limite).all())
+    finally:
+        _fermer(s)
+    _signaler_environnements([(r[0], r[1]) for r in lignes])
 
 
 def _oublier(vivants: set) -> None:
@@ -529,6 +583,8 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
     payment = s.get(models.Payment, ident)
     if payment is None or payment.provider != "lomi" or payment.status != "pending":
         return None  # traitée entre-temps (webhook, autre rattrapage)
+    if not environnement_conforme(payment):
+        return None  # autre environnement (C1) : jamais relue ni changée
     vieille = payment.created_at is not None and now - payment.created_at >= RATTRAPAGE_EXPIRATION
     # Même choix que le webhook : la session de la ligne (issue de NOTRE création,
     # elle porte nos métadonnées) d'abord, la transaction seulement à défaut.
@@ -645,6 +701,11 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
     horloge = horloge or time.monotonic
     debut = horloge()
     choix = []
+    try:
+        _autres_environnements(session_factory)
+    except Exception as e:
+        logger.error("Rattrapage lomi : lecture des paiements d'un autre environnement impossible (%s)",
+                     type(e).__name__)
     try:
         candidats = _candidats(session_factory, now, limite)
         _oublier({c[0] for c in candidats})

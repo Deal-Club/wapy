@@ -559,6 +559,9 @@ class Payment(Base):
     wapy_ref = Column(String(120), unique=True, nullable=True)  # notre référence, renvoyée par le webhook
     provider_tx_id = Column(String(120), unique=True, nullable=True)  # id de transaction chez le fournisseur
     provider_session_id = Column(String(120), unique=True, nullable=True)  # id de session de paiement (checkout)
+    # lomi : environnement (sandbox | live) à la création. Seul ce même environnement
+    # peut conclure la ligne ; NULL = jamais conclue automatiquement.
+    environnement = Column(String(10), nullable=True)
 
 
 class WebhookEvent(Base):

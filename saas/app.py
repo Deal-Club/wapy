@@ -1288,7 +1288,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             "addons": (sub.addons if sub else []) or [],
             "status": sub.status if sub else "trial",
             "current_period_end": sub.current_period_end.isoformat() if sub and sub.current_period_end else "",
-            "enabled": billing.billing_enabled(),
+            "enabled": billing.billing_enabled_pour(tenant.id),
             "features": sorted(ent["features"]),
             "limits": ent["limits"],
             "catalogue": billing.catalogue(),
@@ -1297,14 +1297,14 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     @app.post("/api/billing/subscribe")
     def billing_subscribe(body: SubscribeIn, tenant=Depends(owner_tenant), s=Depends(db)):
         from saas import billing, geniuspay
-        if not billing.billing_enabled():
+        if not billing.billing_enabled_pour(tenant.id):
             raise HTTPException(status_code=400, detail="Paiement non configuré par l'opérateur")
         if body.plan not in billing.PLANS:
             raise HTTPException(status_code=400, detail="Plan inconnu")
         addons = [a for a in (body.addons or []) if a in billing.ADDONS]
         amount = billing.price_for(body.plan, addons)  # prix calculé côté serveur (jamais le client)
         label = billing.PLANS[body.plan]["label"]
-        if billing.provider_actif() == "lomi":
+        if billing.provider_pour(tenant.id) == "lomi":
             return _demarrer_lomi(tenant, s, "subscription", body.plan, addons, amount,
                                   f"Abonnement Wapy {label}")
         try:
@@ -1334,9 +1334,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
 
     def _start_payment(tenant, s, amount, description, meta):
         from saas import billing, geniuspay
-        if not billing.billing_enabled():
+        if not billing.billing_enabled_pour(tenant.id):
             raise HTTPException(status_code=400, detail="Paiement non configuré par l'opérateur")
-        if billing.provider_actif() == "lomi":
+        if billing.provider_pour(tenant.id) == "lomi":
             addons = [meta["addon"]] if meta.get("addon") else []
             return _demarrer_lomi(tenant, s, meta["kind"], meta.get("plan", ""), addons, amount, description)
         try:
@@ -1504,6 +1504,14 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             logger.info("Webhook lomi : événement %s ignoré (id %s)",
                         evenement[:60] or "?", ids["event_id"][:120] or "?")
             return {"received": True}
+        # Environnement annoncé par l'enveloppe signée : journalisé s'il contredit
+        # LOMI_ENV, sans réagir (c'est l'environnement de la LIGNE qui décide).
+        annonce, normalise = lomi.environnement_annonce(enveloppe)
+        if annonce and not normalise:
+            logger.warning("Webhook lomi : lomi_environment %r inconnu (aucune réaction)", annonce)
+        elif normalise and normalise != lomi.environnement():
+            logger.warning("Webhook lomi : lomi_environment %r contredit LOMI_ENV=%s (aucune réaction)",
+                           annonce, lomi.environnement())
         # 3) Événement déjà traité : rien à refaire.
         cle = _cle_evenement(ids["event_id"]) if ids["event_id"] else ""
         if cle and s.get(models.WebhookEvent, cle) is not None:
@@ -1532,6 +1540,13 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         elif pay is None:
             logger.warning("Webhook lomi : %s non rapproché (événement %s)", evenement, cle or "?")
             _alerte_lomi("non rapproché", ids)
+            return {"received": True}
+        elif not paiement.environnement_conforme(pay):
+            # Ligne ouverte dans un autre environnement lomi (ou sans environnement) :
+            # rien n'est relu, appliqué ni noté ; 200 pour ne pas boucler (C1).
+            logger.warning("Webhook lomi : %s pour le paiement %s d'un autre environnement, ignoré",
+                           evenement, ident)
+            paiement.signaler_environnement(ident, pay.environnement)
             return {"received": True}
         elif evenement == "PAYMENT_SUCCEEDED":
             if pay.status in paiement.TRANCHES:

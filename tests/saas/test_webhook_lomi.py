@@ -46,8 +46,11 @@ def alertes(monkeypatch):
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)  # « une alerte par processus » : vierge par test
     # Mémoires « une fois par jour » et du rattrapage : vierges aussi, l'ordre des tests ne compte pas.
     for memoire in ("_AVERTIS", "_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
-                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES"):
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_NON_CONCLUS", "_CLES_ABSENTES",
+                    "_JOURNAUX_LIMITES"):
         monkeypatch.setattr(paiement, memoire, {}, raising=False)
+    for memoire in ("_ENV_SIGNALES", "_SUCCES_SIGNALES"):
+        monkeypatch.setattr(paiement, memoire, set(), raising=False)
     return envoyees
 
 
@@ -119,13 +122,13 @@ def _etablissement(s, statut="trial", plan="", addons=None, fin=None):
 
 
 def _paiement(s, tenant, kind="subscription", plan="pro", addons=None, amount=None,
-              status="pending", session_id="cs_1", tx_id=None):
+              status="pending", session_id="cs_1", tx_id=None, environnement="sandbox"):
     if amount is None:
         amount = billing.price_for(plan, addons) if kind == "subscription" else 5000
     p = models.Payment(tenant_id=tenant.id, provider="lomi", kind=kind, plan=plan,
                        addons=list(addons or []), amount=amount, currency="XOF", status=status,
                        wapy_ref=uuid.uuid4().hex, provider_session_id=session_id,
-                       provider_tx_id=tx_id)
+                       provider_tx_id=tx_id, environnement=environnement)
     s.add(p)
     s.commit()
     return p
@@ -971,3 +974,71 @@ def test_webhook_ne_journalise_ni_secret_ni_corps(sf, client, lomi_lu, journal):
     assert journal
     for ligne in journal:
         assert WHSEC not in ligne and CLE not in ligne and marqueur not in ligne
+
+
+# --- Environnement de la ligne (C1) -----------------------------------------------
+
+def _live(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.example")
+
+
+@pytest.mark.parametrize("ligne, courant", [("sandbox", "live"), ("live", "sandbox"), (None, "sandbox"),
+                                            (None, "live")])
+@pytest.mark.parametrize("evenement", ["PAYMENT_SUCCEEDED", "PAYMENT_FAILED"])
+def test_webhook_ligne_d_un_autre_environnement_rien_d_active_une_alerte(
+        sf, client, lomi_lu, alertes, monkeypatch, ligne, courant, evenement):
+    if courant == "live":
+        _live(monkeypatch)
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, environnement=ligne)
+    lomi_lu.reponse = _lecture(p)
+    for i in range(3):
+        r = _envoyer(client, _enveloppe(event=evenement, event_id=f"evt_{i}", ref=p.wapy_ref))
+        assert r.status_code == 200 and r.json() == {"received": True}  # pas de boucle de rejeu
+    assert lomi_lu.appels == []
+    _rien_n_a_bouge(sf, p, t)  # ni activation, ni changement, ni événement noté
+    assert len(alertes) == 1 and f"n°{p.id}" in alertes[0] and "environnement" in alertes[0]
+    assert WHSEC not in alertes[0] and CLE not in alertes[0]
+
+
+@pytest.mark.parametrize("annonce, courant, motif", [
+    ("test", "live", "contredit"), ("sandbox", "live", "contredit"),
+    ("production", "sandbox", "contredit"), ("LIVE", "sandbox", "contredit"),
+    ("staging", "sandbox", "inconnu"),
+])
+def test_webhook_lomi_environment_contradictoire_journalise_sans_reagir(
+        sf, client, lomi_lu, journal, monkeypatch, annonce, courant, motif):
+    if courant == "live":
+        _live(monkeypatch)
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, environnement=courant)
+    lomi_lu.reponse = _lecture(p)
+    env = _enveloppe(ref=p.wapy_ref)
+    env["lomi_environment"] = annonce
+    assert _envoyer(client, env).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"  # aucune réaction
+    lignes = [ligne for ligne in journal if "lomi_environment" in ligne]
+    assert len(lignes) == 1 and motif in lignes[0]
+
+
+@pytest.mark.parametrize("annonce, courant", [("test", "sandbox"), ("sandbox", "sandbox"),
+                                              ("production", "live"), ("live", "live"), (None, "sandbox")])
+def test_webhook_lomi_environment_coherent_rien_a_journaliser(
+        sf, client, lomi_lu, journal, monkeypatch, annonce, courant):
+    if courant == "live":
+        _live(monkeypatch)
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, environnement=courant)
+    lomi_lu.reponse = _lecture(p)
+    env = _enveloppe(ref=p.wapy_ref)
+    if annonce is None:
+        env.pop("lomi_environment")
+    else:
+        env["lomi_environment"] = annonce
+    assert _envoyer(client, env).status_code == 200
+    assert not [ligne for ligne in journal if "lomi_environment" in ligne]

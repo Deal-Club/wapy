@@ -101,3 +101,33 @@ def test_base_ancienne_recoit_les_colonnes_de_paiement(tmp_path):
         with eng.begin() as c:
             c.execute(sa.text("INSERT INTO payments (id, tenant_id, wapy_ref, provider) VALUES (4, 1, 'a', 'lomi')"))
     eng.dispose()
+
+
+def test_environnement_de_paiement_base_neuve_et_ancienne(tmp_path):
+    """0007 : la colonne existe déjà sur une base neuve (create_all de 0001), elle est
+    ajoutée sur l'ancienne, nulle pour les lignes existantes ; deux passages sans effet."""
+    neuve = _url(tmp_path, "neuve.db")
+    db.migrer(neuve)
+    db.migrer(neuve)
+    assert "environnement" in _colonnes(neuve, "payments")
+
+    url = _url(tmp_path)
+    eng = sa.create_engine(url)
+    with eng.begin() as c:
+        c.execute(sa.text("CREATE TABLE tenants (id INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, slug VARCHAR(255))"))
+        c.execute(sa.text(
+            "CREATE TABLE payments (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, chat_id VARCHAR(120), "
+            "reference VARCHAR(120), amount INTEGER, currency VARCHAR(10), status VARCHAR(30), "
+            "description TEXT, checkout_url TEXT, created_at DATETIME)"
+        ))
+        c.execute(sa.text("INSERT INTO tenants (id, name, slug) VALUES (1, 'T', 't')"))
+        c.execute(sa.text("INSERT INTO payments (id, tenant_id, reference, amount, status) VALUES (1, 1, 'r1', 5000, 'pending')"))
+    eng.dispose()
+    db.migrer(url)
+    db.migrer(url)
+    assert "environnement" in _colonnes(url, "payments")
+    eng = sa.create_engine(url)
+    with eng.connect() as c:
+        assert c.execute(sa.text("SELECT environnement FROM payments WHERE id = 1")).scalar() is None
+        assert c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0007"
+    eng.dispose()

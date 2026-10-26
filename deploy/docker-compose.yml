@@ -53,12 +53,15 @@ services:
       - GENIUSPAY_WEBHOOK_SECRET=${GENIUSPAY_WEBHOOK_SECRET:-}
       - GENIUSPAY_BASE_URL=${GENIUSPAY_BASE_URL:-https://geniuspay.ci/api/v1/merchant}
       # lomi : facturation des abonnements Wapy (mise en service : docs/lomi-facturation.md).
-      # BILLING_PROVIDER vide = lomi si les clés lomi sont posées, GeniusPay sinon.
-      # `geniuspay` force le repli. LOMI_API_BASE : adresse live, obligatoire en live.
+      # BILLING_PROVIDER vide = lomi seulement en live avec des clés cohérentes,
+      # GeniusPay sinon. `lomi` en sandbox ne vaut que pour LOMI_SANDBOX_TENANTS
+      # (numéros d'établissements, séparés par des virgules) ; les autres paient via
+      # GeniusPay. LOMI_API_BASE : adresse live, obligatoire en live.
       - LOMI_SECRET_KEY=${LOMI_SECRET_KEY:-}
       - LOMI_WEBHOOK_SECRET=${LOMI_WEBHOOK_SECRET:-}
       - LOMI_ENV=${LOMI_ENV:-sandbox}
       - LOMI_API_BASE=${LOMI_API_BASE:-}
+      - LOMI_SANDBOX_TENANTS=${LOMI_SANDBOX_TENANTS:-}
       - BILLING_PROVIDER=${BILLING_PROVIDER:-}
       # Un seul client OAuth pour l'Agenda ET la connexion par compte Google.
       # Ses URI de redirection autorisees doivent contenir les deux :

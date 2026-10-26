@@ -44,8 +44,11 @@ def alertes(monkeypatch):
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
     # Mémoires « une fois par jour » et du rattrapage : vierges aussi, l'ordre des tests ne compte pas.
     for memoire in ("_AVERTIS", "_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
-                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES"):
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_NON_CONCLUS", "_CLES_ABSENTES",
+                    "_JOURNAUX_LIMITES"):
         monkeypatch.setattr(paiement, memoire, {}, raising=False)
+    for memoire in ("_ENV_SIGNALES", "_SUCCES_SIGNALES"):
+        monkeypatch.setattr(paiement, memoire, set(), raising=False)
     return envoyees
 
 
