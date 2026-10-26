@@ -3,7 +3,9 @@
 Module purement HTTP / crypto : aucun accès base de données.
 
 - create_checkout : crée une session de paiement et renvoie l'URL à ouvrir.
-- lire_paiement : relit l'état d'une transaction / session (source de vérité).
+- lire_paiement_verifie : relecture qui fait foi (la TRANSACTION décide), utilisée
+  par le webhook et le rattrapage.
+- lire_paiement : relecture brute d'une transaction ou d'une session (tests, diagnostic).
 - verifier_signature / recent : validation des webhooks (HMAC-SHA256 du corps brut).
 - extraire_identifiants : lecture tolérante de l'enveloppe d'un webhook.
 
@@ -243,6 +245,86 @@ def lire_paiement(session_id: str = "", tx_id: str = "") -> dict:
         "ref": _ref(o, brut),
         "tx_id": tx,
         "session_id": sess,
+    }
+
+
+def _get(chemin: str) -> dict:
+    """GET authentifié, objet utile (enveloppes data / data.object traversées)."""
+    try:
+        r = requests.get(f"{base_url()}{chemin}", headers=_en_tetes(),
+                         timeout=TIMEOUT_LECTURE, allow_redirects=False)
+    except requests.RequestException as e:
+        raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
+    if not (200 <= r.status_code < 300):
+        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    try:
+        brut = r.json()
+    except ValueError:
+        raise LomiError("réponse lomi illisible") from None
+    if not isinstance(brut, dict):
+        raise LomiError("réponse lomi inattendue")
+    return brut
+
+
+def _tx_de_session(o: dict) -> str:
+    """Identifiant de la transaction portée par une session, "" si aucune."""
+    # À confirmer sur le sandbox : champ `transaction_id`, ou objet `transaction`.
+    tx = _txt(o.get("transaction_id"))
+    if not tx:
+        tx = _txt(_dict(o.get("transaction")).get("id"))
+    # À confirmer sur le sandbox : liste `transactions` (une seule entrée exploitable ;
+    # plusieurs tentatives = rien de deviné, la ligne reste à relire).
+    liste = o.get("transactions")
+    if not tx and isinstance(liste, list) and len(liste) == 1:
+        tx = _txt(_dict(liste[0]).get("id")) or _txt(_dict(liste[0]).get("transaction_id"))
+    return tx
+
+
+def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
+    """Relecture qui fait foi : la décision vient TOUJOURS de la transaction.
+
+    Sur une session, montant, devise et référence ne sont que l'écho de NOTRE
+    demande, et un paiement retenu (held) ou remboursé n'y paraît pas. Donc :
+    `tx_id` connu -> `/transactions/{tx_id}` ; sinon la session n'est lue que pour
+    y trouver la transaction, puis celle-ci est lue. Session sans transaction :
+    `statut` « inconnu » (jamais completed), `statut_session` dit ce que montre la
+    session, rien d'autre n'en est repris.
+
+    Retour : statut, montant (`amount`), montant_brut (`gross_amount`), devise,
+    ref (metadata.wapy_ref de la transaction), session_id (session portée par la
+    transaction, jamais l'argument), tx_id, statut_session, source.
+    """
+    if not configure():
+        raise LomiError("lomi non configuré")
+    for ident in (tx_id, session_id):
+        if ident and not identifiant_sur(ident):
+            raise LomiError("identifiant de paiement invalide")
+    if not tx_id and not session_id:
+        raise LomiError("identifiant de paiement manquant")
+    statut_session = ""
+    if not tx_id:
+        # À confirmer sur le sandbox : chemin de la session et champ de statut.
+        session = _deballer(_get(f"/checkout-sessions/{session_id}"))
+        statut_session = _statut(session.get("status"))
+        tx_id = _tx_de_session(session)
+        if not tx_id:
+            return {"statut": "inconnu", "montant": 0, "montant_brut": 0, "devise": "", "ref": "",
+                    "tx_id": "", "session_id": "", "statut_session": statut_session, "source": "session"}
+        if not identifiant_sur(tx_id):
+            raise LomiError("identifiant de transaction hors format")
+    # À confirmer sur le sandbox : chemin de la transaction et noms des champs.
+    brut = _get(f"/transactions/{tx_id}")
+    o = _deballer(brut)
+    return {
+        "statut": _statut(o.get("transaction_status", o.get("status"))),
+        "montant": _entier(o.get("amount")),
+        "montant_brut": _entier(o.get("gross_amount")),
+        "devise": _txt(o.get("currency_code")),
+        "ref": _ref(o, brut),
+        "tx_id": tx_id,
+        "session_id": _txt(o.get("checkout_session_id")),  # À confirmer sur le sandbox
+        "statut_session": statut_session,
+        "source": "transaction",
     }
 
 

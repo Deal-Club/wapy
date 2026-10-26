@@ -397,3 +397,89 @@ def test_extraire_type_inconnu_ne_devine_pas():
     assert r["tx_id"] == "" and r["session_id"] == ""
     r = lomi.extraire_identifiants({"data": {"id": "zz_1", "object": "mystere"}})
     assert r["tx_id"] == "" and r["session_id"] == ""
+
+
+# --- Relecture vérifiée : la TRANSACTION décide (I2) ---------------------------
+
+def _routeur(monkeypatch, reponses):
+    """Faux GET : réponse selon le chemin ; note les URL appelées."""
+    appels = []
+
+    def get(url, **kw):
+        appels.append(url[len(SANDBOX):])
+        r = reponses[url[len(SANDBOX):]]
+        return r if isinstance(r, Rep) else Rep(r)
+
+    monkeypatch.setattr(requests, "get", get)
+    return appels
+
+
+TX = {"transaction_id": "tx_1", "transaction_status": "completed", "amount": 28900,
+      "gross_amount": 29500, "currency_code": "XOF", "checkout_session_id": "cs_1",
+      "metadata": {"wapy_ref": "ref-9"}}
+
+
+def test_verifie_par_transaction_connue(monkeypatch):
+    appels = _routeur(monkeypatch, {"/transactions/tx_1": TX})
+    r = lomi.lire_paiement_verifie(session_id="cs_1", tx_id="tx_1")
+    assert appels == ["/transactions/tx_1"]  # la session n'est pas relue
+    assert r["statut"] == "completed" and r["source"] == "transaction"
+    assert (r["montant"], r["montant_brut"], r["devise"]) == (28900, 29500, "XOF")
+    assert (r["ref"], r["session_id"], r["tx_id"]) == ("ref-9", "cs_1", "tx_1")
+
+
+def test_verifie_par_session_lit_ensuite_la_transaction(monkeypatch):
+    # La session se dit « completed » et porte nos montants (écho de NOTRE demande) ;
+    # la transaction, elle, est retenue : c'est elle qui décide.
+    session = {"id": "cs_1", "status": "completed", "amount": 28900, "currency_code": "XOF",
+               "transaction_id": "tx_1", "metadata": {"wapy_ref": "ref-9"}}
+    appels = _routeur(monkeypatch, {"/checkout-sessions/cs_1": session,
+                                    "/transactions/tx_1": dict(TX, transaction_status="held")})
+    r = lomi.lire_paiement_verifie(session_id="cs_1")
+    assert appels == ["/checkout-sessions/cs_1", "/transactions/tx_1"]
+    assert r["statut"] == "held" and r["tx_id"] == "tx_1" and r["source"] == "transaction"
+
+
+@pytest.mark.parametrize("statut_session, attendu", [("completed", "completed"), ("expired", "expired"),
+                                                     ("open", "pending"), ("failed", "failed")])
+def test_verifie_session_sans_transaction_jamais_completed(monkeypatch, statut_session, attendu):
+    session = {"id": "cs_1", "status": statut_session, "amount": 28900, "currency_code": "XOF",
+               "metadata": {"wapy_ref": "ref-9"}}
+    appels = _routeur(monkeypatch, {"/checkout-sessions/cs_1": session})
+    r = lomi.lire_paiement_verifie(session_id="cs_1")
+    assert appels == ["/checkout-sessions/cs_1"]
+    assert r["statut"] == "inconnu" and r["statut_session"] == attendu and r["source"] == "session"
+    # Rien n'est repris de la session : ni montant, ni référence, ni identifiant.
+    assert (r["montant"], r["montant_brut"], r["devise"], r["ref"], r["tx_id"], r["session_id"]) == (
+        0, 0, "", "", "", "")
+
+
+def test_verifie_transaction_sans_session_n_en_invente_pas(monkeypatch):
+    sans = {k: v for k, v in TX.items() if k != "checkout_session_id"}
+    _routeur(monkeypatch, {"/transactions/tx_1": sans})
+    r = lomi.lire_paiement_verifie(session_id="cs_1", tx_id="tx_1")
+    assert r["session_id"] == ""  # jamais l'écho de l'identifiant passé en argument
+
+
+def test_verifie_transaction_de_session_hors_format_refusee(monkeypatch):
+    session = {"id": "cs_1", "status": "completed", "transaction_id": "../x"}
+    appels = _routeur(monkeypatch, {"/checkout-sessions/cs_1": session})
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie(session_id="cs_1")
+    assert appels == ["/checkout-sessions/cs_1"]
+
+
+def test_verifie_echoue_ferme(monkeypatch):
+    appels = _compte(monkeypatch)
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie()
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie(tx_id="a/b")
+    monkeypatch.delenv("LOMI_SECRET_KEY")
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie(tx_id="tx_1")
+    assert appels == []
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    _routeur(monkeypatch, {"/transactions/tx_1": Rep({}, 404)})
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie(tx_id="tx_1")

@@ -715,3 +715,50 @@ def test_geniuspay_trois_livraisons_sans_ligne_n_allongent_pas_la_periode(sf, mo
     for fin in fins:
         assert abs((fin - attendu).total_seconds()) < 60
     assert s.query(models.Payment).count() == 0
+
+
+# --- Rattachement de la transaction et montant brut (I2) ------------------------
+
+def _avec_session(s, t, session="cs_ligne"):
+    p = _paiement(s, t, "subscription", plan="pro")
+    p.provider_session_id = session
+    s.commit()
+    return p
+
+
+def test_transaction_rattachee_par_la_session_seule_active(sf):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _avec_session(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture(p, ref="", session_id="cs_ligne"), MAINTENANT) == "completed"
+
+
+@pytest.mark.parametrize("ref, session, issue", [
+    ("", "", "indetermine"),                 # rien ne rattache la transaction à la ligne
+    (None, None, "indetermine"),
+    ("autre", "cs_ligne", "anomalie"),       # une valeur présente et différente suffit
+    ("MEME", "cs_autre", "anomalie"),
+    ("", "cs_autre", "anomalie"),
+    ("MEME", "", "completed"),
+])
+def test_rattachement_de_la_transaction(sf, alertes, ref, session, issue):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _avec_session(s, t)
+    lu = _lecture(p, ref=p.wapy_ref if ref == "MEME" else ref, session_id=session)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == issue
+    assert (s.get(models.Subscription, t.id).status == "active") is (issue == "completed")
+
+
+@pytest.mark.parametrize("montant, brut, issue", [
+    ("LIGNE", 0, "completed"), (0, "LIGNE", "completed"), ("LIGNE", 99999, "completed"),
+    (99999, "LIGNE", "completed"), (99999, 88888, "anomalie"), (0, 0, "indetermine"),
+    (99999, 0, "anomalie"),
+])
+def test_montant_net_ou_brut(sf, alertes, montant, brut, issue):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    lu = _lecture(p, montant=p.amount if montant == "LIGNE" else montant,
+                  montant_brut=p.amount if brut == "LIGNE" else brut)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == issue

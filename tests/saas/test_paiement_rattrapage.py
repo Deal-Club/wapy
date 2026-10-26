@@ -87,7 +87,7 @@ def journal():
 
 
 class _Lecteur:
-    """Faux `lomi.lire_paiement` : rend `reponse` (dict, exception ou fonction), note les appels."""
+    """Faux `lomi.lire_paiement_verifie` : rend `reponse` (dict, exception ou fonction), note les appels."""
 
     def __init__(self, reponse=None):
         self.appels = []
@@ -130,8 +130,10 @@ def _paiement(s, tenant, age=timedelta(minutes=10), maintenant=MAINTENANT, kind=
 
 
 def _lecture(p, **k):
+    # Transaction relue (I2) : rattachée à la ligne par sa métadonnée `wapy_ref` ;
+    # elle ne porte pas de session sauf mention contraire.
     lu = {"statut": "completed", "montant": p.amount, "devise": "XOF", "ref": p.wapy_ref,
-          "tx_id": "tx_1", "session_id": p.provider_session_id or ""}
+          "tx_id": "tx_1", "source": "transaction"}
     lu.update(k)
     return lu
 
@@ -170,7 +172,8 @@ def test_rattrapage_relit_par_session_sinon_par_transaction(sf):
     p2 = _paiement(s, t, session_id=None, tx_id="tx_B", age=timedelta(minutes=20))
     lire = _Lecteur(lambda session_id, tx_id: {"statut": "pending"})
     assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
-    assert lire.appels == [{"session_id": "cs_A", "tx_id": ""}, {"session_id": "", "tx_id": "tx_B"}]
+    # I2 : la transaction connue de la ligne est passée, la session à défaut.
+    assert lire.appels == [{"session_id": "cs_A", "tx_id": "tx_A"}, {"session_id": "", "tx_id": "tx_B"}]
     assert _en_base(sf, p1)[0] == _en_base(sf, p2)[0] == "pending"
 
 
@@ -490,7 +493,7 @@ def chemin(request, monkeypatch):
 
 def test_rattrapage_et_webhook_croises_activent_une_fois(sf, monkeypatch, chemin):
     maintenant, fin, p = _abonne(sf)
-    monkeypatch.setattr(lomi, "lire_paiement", _Lecteur(_lecture(p)))
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", _Lecteur(_lecture(p)))
     client = TestClient(create_app(session_factory=sf))
     # Webhook traité d'abord, puis rattrapage : la ligne n'est plus en attente.
     assert _webhook(client, p).status_code == 200
@@ -502,7 +505,7 @@ def test_rattrapage_et_webhook_croises_activent_une_fois(sf, monkeypatch, chemin
 
 def test_webhook_pendant_la_relecture_du_rattrapage_active_une_fois(sf, monkeypatch, chemin):
     maintenant, fin, p = _abonne(sf)
-    monkeypatch.setattr(lomi, "lire_paiement", _Lecteur(_lecture(p)))
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", _Lecteur(_lecture(p)))
     client = TestClient(create_app(session_factory=sf))
     codes = []
 
@@ -876,7 +879,7 @@ def test_rattrapage_puis_webhook_repond_200_sans_rien_reappliquer(sf, monkeypatc
     maintenant, fin, p = _abonne(sf)
     assert paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(_lecture(p))) == dict(VIDE, actives=1)
     lire_webhook = _Lecteur(_lecture(p))
-    monkeypatch.setattr(lomi, "lire_paiement", lire_webhook)
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lire_webhook)
     client = TestClient(create_app(session_factory=sf))
     r = _webhook(client, p)
     assert r.status_code == 200 and r.json() == {"received": True}
@@ -1032,3 +1035,47 @@ def test_rattrapage_ligne_d_un_autre_environnement_ignoree_et_signalee_une_fois(
     assert len([a for a in alertes if "environnement" in a]) == 1
     # Le webhook partage la mémoire : pas de seconde alerte pour la même ligne.
     assert paiement.signaler_environnement(autre.id, autre.environnement) is False
+
+
+# --- Relecture vérifiée (I2) ---------------------------------------------------------
+
+def test_rattrapage_relit_par_lire_paiement_verifie(sf, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, tx_id="tx_A")
+    lire = _Lecteur(_lecture(p, tx_id="tx_A"))
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lire)
+    monkeypatch.setattr(lomi, "lire_paiement", _Lecteur(AssertionError("lire_paiement ne sert plus")))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    assert lire.appels == [{"session_id": p.provider_session_id, "tx_id": "tx_A"}]
+
+
+def _session_seule(statut):
+    return {"statut": "inconnu", "montant": 0, "montant_brut": 0, "devise": "", "ref": "", "tx_id": "",
+            "session_id": "", "statut_session": statut, "source": "session"}
+
+
+@pytest.mark.parametrize("statut_session, age, tx, attendu", [
+    ("expired", timedelta(hours=2, minutes=1), None, "expired"),   # session expirée, aucune transaction
+    ("expired", timedelta(hours=1, minutes=59), None, "pending"),  # trop tôt
+    ("expired", timedelta(hours=3), "tx_connu", "pending"),        # une transaction est connue
+    ("failed", timedelta(hours=3), None, "pending"),               # la session seule ne conclut pas
+    ("pending", timedelta(hours=3), None, "pending"),
+])
+def test_session_seule_ne_ferme_que_expiree_sans_transaction_apres_2h(sf, alertes, statut_session, age, tx, attendu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=age, tx_id=tx)
+    lire = _Lecteur(_session_seule(statut_session))
+    bilan = paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert bilan == (dict(VIDE, fermes=1) if attendu == "expired" else VIDE)
+    assert _en_base(sf, p)[:3] == (attendu, None if tx is None else tx, "trial")
+
+
+@pytest.mark.parametrize("statut", ["failed", "expired"])
+def test_echec_lu_sur_la_transaction_ferme_la_ligne(sf, statut):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(minutes=30))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut=statut))) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == statut

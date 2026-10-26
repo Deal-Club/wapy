@@ -292,7 +292,7 @@ def _indetermine(s, payment, absents: list, now=None) -> str:
 
 def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
                     tx_signale: str = "", exiger_pending: bool = False) -> str:
-    """Décide d'après une relecture chez lomi (`lomi.lire_paiement`). Ne valide rien.
+    """Décide d'après une relecture chez lomi (`lomi.lire_paiement_verifie`). Ne valide rien.
 
     `tx_signale` : transaction annoncée par un webhook SIGNÉ (identifiant sûr, de
     genre transaction). Notée seulement si la relecture conforme n'en donne pas et
@@ -304,12 +304,14 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
 
     Issue : deja_traite | verrouille | attente | indetermine | failed | expired |
     refunded | anomalie | completed | deja_inclus. Échec fermé : seule une lecture
-    `completed` dont montant, devise et référence correspondent à la ligne active.
+    `completed` (d'une transaction) conforme active : devise XOF, montant net OU
+    brut égal à celui de la ligne, transaction rattachée à la ligne par notre
+    référence OU par notre session.
 
-    Lecture `completed` à laquelle il manque la référence, le montant ou la devise :
-    `indetermine`, rien n'est changé (la ligne reste `pending` et sera relue), une
-    seule alerte par paiement et par processus. Seule une valeur PRÉSENTE et
-    différente donne `anomalie` (issue définitive).
+    Lecture `completed` sans rattachement (ni référence ni session), sans montant ou
+    sans devise : `indetermine`, rien n'est changé (la ligne reste `pending` et sera
+    relue), une seule alerte par paiement et par processus. Seule une valeur
+    PRÉSENTE et différente donne `anomalie` (issue définitive).
     """
     if payment.status in TRANCHES:
         return "deja_traite"
@@ -338,14 +340,22 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
                      payment.id, statut)
         return "attente"
 
-    montant, devise, ref = lecture.get("montant"), lecture.get("devise"), lecture.get("ref")
+    devise, ref, sess = lecture.get("devise"), lecture.get("ref"), lecture.get("session_id")
     if not payment.wapy_ref or (payment.amount or 0) <= 0:
         # Ligne inexploitable (jamais pour une ligne ouverte par `demarrer`).
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Ligne de paiement sans référence ou sans montant : impossible à vérifier")
+    # Montant net (`amount`) ou brut (`gross_amount`) : l'un des deux doit être le nôtre.
+    montants = [m for m in (lecture.get("montant"), lecture.get("montant_brut"))
+                if type(m) is int and m != 0]
+    # Rattachement de la transaction à la ligne : notre référence (métadonnée de la
+    # transaction) ou notre session (portée par la transaction). Une session n'est
+    # comparée que si la ligne en a une.
+    ref_lue = isinstance(ref, str) and ref != ""
+    sess_lue = isinstance(sess, str) and sess != "" and bool(payment.provider_session_id)
     absents = [nom for nom, present in (
-        ("référence", isinstance(ref, str) and ref != ""),
-        ("montant", type(montant) is int and montant != 0),
+        ("référence ou session", ref_lue or sess_lue),
+        ("montant", bool(montants)),
         ("devise", isinstance(devise, str) and devise != ""),
     ) if not present]
     if absents:
@@ -354,10 +364,13 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     ecarts = []
     if devise != "XOF":
         ecarts.append(f"devise lue {telegram._echapper(devise)}")
-    if montant != payment.amount:
-        ecarts.append(f"montant lu {_lisible(montant)} au lieu de {_lisible(payment.amount)}")
-    if ref != payment.wapy_ref:
+    if payment.amount not in montants:
+        lus = " / ".join(_lisible(m) for m in montants)
+        ecarts.append(f"montant lu {lus} au lieu de {_lisible(payment.amount)}")
+    if ref_lue and ref != payment.wapy_ref:
         ecarts.append("référence différente")
+    if sess_lue and sess != payment.provider_session_id:
+        ecarts.append("session différente")
     if ecarts:
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Paiement lu chez lomi non conforme : " + ", ".join(ecarts))
@@ -433,6 +446,7 @@ def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: 
 RATTRAPAGE_AGE_MIN = timedelta(minutes=5)     # laisse d'abord au webhook le temps d'arriver
 RATTRAPAGE_EXPIRATION = timedelta(hours=24)   # au-delà, une ligne sans issue peut expirer
 RATTRAPAGE_BUDGET = 30.0                      # secondes : au-delà, plus de nouvelle ligne
+RATTRAPAGE_SESSION_EXPIREE = timedelta(hours=2)  # session expirée sans transaction : close au-delà
 RATTRAPAGE_ERREURS_MAX = 3                    # erreurs de suite avant l'alerte (après 24 h)
 _FERMEES = ("failed", "expired", "refunded", "anomalie", "deja_inclus")
 
@@ -586,15 +600,15 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
     if not environnement_conforme(payment):
         return None  # autre environnement (C1) : jamais relue ni changée
     vieille = payment.created_at is not None and now - payment.created_at >= RATTRAPAGE_EXPIRATION
-    # Même choix que le webhook : la session de la ligne (issue de NOTRE création,
-    # elle porte nos métadonnées) d'abord, la transaction seulement à défaut.
+    # Relecture vérifiée (I2) : la transaction connue de la ligne, sinon la session,
+    # lue seulement pour y trouver la transaction ; la décision vient de celle-ci.
     sess, tx = payment.provider_session_id or "", payment.provider_tx_id or ""
     if not sess and not tx:
         # Création jamais aboutie chez lomi : rien à relire. Elle attend 24 h, puis expire.
         return _expirer(s, payment, now) if vieille else None
     # Aucune transaction de base ouverte pendant l'appel réseau ; la ligne est relue après.
     s.rollback()
-    lecture = lire(session_id=sess) if sess else lire(tx_id=tx)
+    lecture = lire(session_id=sess, tx_id=tx)
     lecture = lecture if isinstance(lecture, dict) else {}
     payment = s.get(models.Payment, ident)
     if payment is None or payment.status != "pending":
@@ -606,12 +620,22 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
             return "actives"
         if issue in _FERMEES:
             return "fermes"
+        if (issue == "attente" and lecture.get("source") == "session" and not tx
+                and lecture.get("statut_session") == "expired" and payment.created_at is not None
+                and now - payment.created_at > RATTRAPAGE_SESSION_EXPIREE):
+            # Session expirée sans aucune transaction connue : rien n'a pu être payé.
+            return _expirer(s, payment, now)
         if not vieille or issue not in ("attente", "indetermine"):
             return None  # en attente, ligne tenue ailleurs ou déjà traitée : rien de plus
         statut = lecture.get("statut")
         if issue == "attente" and statut == "pending":
             return _expirer(s, payment, now)  # rien de payé en vue chez lomi après 24 h
-        cause = "incomplète" if issue == "indetermine" else f"statut « {_lisible(statut)} »"
+        if issue == "indetermine":
+            cause = "incomplète"
+        elif lecture.get("source") == "session":
+            cause = f"session « {_lisible(lecture.get('statut_session') or '?')} » sans transaction"
+        else:
+            cause = f"statut « {_lisible(statut)} »"
         return _garder(s, payment, cause, now)
 
 
@@ -690,14 +714,15 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
     `deja_inclus` ferment ; le reste laisse la ligne en attente. Au-delà de 24 h,
     une relecture `pending` (ou une ligne sans identifiant lomi) expire ; une
     relecture incomplète ou d'un statut inconnu garde la ligne et prévient
-    l'opérateur une fois par jour. `lecteur` remplace `lomi.lire_paiement` et
+    l'opérateur une fois par jour. Une session expirée sans aucune transaction
+    connue ferme la ligne au-delà de 2 h. `lecteur` remplace `lomi.lire_paiement_verifie` et
     `horloge` remplace `time.monotonic` (tests).
     """
     bilan = {"actives": 0, "fermes": 0, "gardes": 0, "erreurs": 0}
     if not lomi.configure():
         return bilan  # échec fermé : ni relecture ni journal
     now = now or datetime.utcnow()
-    lire = lecteur or lomi.lire_paiement
+    lire = lecteur or lomi.lire_paiement_verifie
     horloge = horloge or time.monotonic
     debut = horloge()
     choix = []

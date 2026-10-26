@@ -69,7 +69,7 @@ def client(sf):
 
 
 class _Lomi:
-    """Faux `lomi.lire_paiement` : rend `reponse` (dict, exception ou fonction), note les appels."""
+    """Faux `lomi.lire_paiement_verifie` : rend `reponse` (dict, exception ou fonction), note les appels."""
 
     def __init__(self):
         self.appels = []
@@ -86,7 +86,7 @@ class _Lomi:
 @pytest.fixture
 def lomi_lu(monkeypatch):
     faux = _Lomi()
-    monkeypatch.setattr(lomi, "lire_paiement", faux)
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", faux)
     return faux
 
 
@@ -135,8 +135,10 @@ def _paiement(s, tenant, kind="subscription", plan="pro", addons=None, amount=No
 
 
 def _lecture(p, **k):
+    # Transaction relue (I2) : rattachée à la ligne par sa métadonnée `wapy_ref` ;
+    # elle ne porte pas de session sauf mention contraire.
     lu = {"statut": "completed", "montant": p.amount, "devise": "XOF", "ref": p.wapy_ref,
-          "tx_id": "tx_1", "session_id": p.provider_session_id or ""}
+          "tx_id": "tx_1", "source": "transaction"}
     lu.update(k)
     return lu
 
@@ -296,9 +298,9 @@ def test_webhook_succes_active_une_fois_et_repond_200(sf, client, lomi_lu, alert
     lomi_lu.reponse = _lecture(p, tx_id="tx_9")
     r = _envoyer(client, _enveloppe(ref=p.wapy_ref, tx_id="tx_9"))
     assert r.status_code == 200 and r.json() == {"received": True}
-    # Relu chez lomi par la session de la ligne (issue de NOTRE création, elle porte
-    # nos métadonnées), pas par la transaction annoncée dans l'événement.
-    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": ""}]
+    # Relu chez lomi par la transaction CERTAINE du corps signé (I2) : seule la
+    # transaction prouve l'encaissement.
+    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": "tx_9"}]
     v = sf()
     pay = v.get(models.Payment, p.id)
     assert (pay.status, pay.provider_tx_id) == ("completed", "tx_9")
@@ -408,7 +410,7 @@ def test_webhook_retrouve_le_paiement_par_session_puis_par_transaction(sf, clien
     lomi_lu.reponse = _lecture(p, tx_id="tx_A")
     r = _envoyer(client, _enveloppe(event_id="evt_A", ref="", session_id="cs_A", tx_id="tx_A"))
     assert r.status_code == 200
-    assert lomi_lu.appels == [{"session_id": "cs_A", "tx_id": ""}]
+    assert lomi_lu.appels == [{"session_id": "cs_A", "tx_id": "tx_A"}]
     assert sf().get(models.Payment, p.id).status == "completed"
 
     # Ni référence ni session : l'identifiant de transaction déjà noté sur la ligne
@@ -422,31 +424,40 @@ def test_webhook_retrouve_le_paiement_par_session_puis_par_transaction(sf, clien
     assert alertes == []
 
 
-def test_webhook_relit_par_session_de_la_ligne_sinon_par_transaction(sf, client, lomi_lu, alertes):
+def test_webhook_relit_par_transaction_sinon_par_session(sf, client, lomi_lu, alertes):
+    """I2 : la transaction certaine du corps signé, sinon celle de la ligne, sinon la
+    session (lue seulement pour y trouver la transaction)."""
     s = sf()
     t = _etablissement(s)
-    # La session de la ligne d'abord, même quand l'événement et la ligne portent une transaction...
-    p1 = _paiement(s, t, session_id="cs_1", tx_id="tx_connu")
-    lomi_lu.reponse = _lecture(p1, tx_id="tx_connu")
+    # Transaction certaine dans l'événement : relue telle quelle.
+    p1 = _paiement(s, t, session_id="cs_1")
+    lomi_lu.reponse = _lecture(p1, tx_id="tx_evt")
     assert _envoyer(client, _enveloppe(event_id="e1", ref=p1.wapy_ref, tx_id="tx_evt")).status_code == 200
-    assert lomi_lu.appels[-1] == {"session_id": "cs_1", "tx_id": ""}
-    # ...sans session sur la ligne : la transaction de l'événement...
+    assert lomi_lu.appels[-1] == {"session_id": "cs_1", "tx_id": "tx_evt"}
+    # ...même quand la ligne n'a pas de session...
     p2 = _paiement(s, t, session_id=None, tx_id="tx_ligne_2")
     lomi_lu.reponse = _lecture(p2, tx_id="tx_evt_2")
     assert _envoyer(client, _enveloppe(event_id="e2", ref=p2.wapy_ref, tx_id="tx_evt_2", session_id="")).status_code == 200
     assert lomi_lu.appels[-1] == {"session_id": "", "tx_id": "tx_evt_2"}
-    # ...sinon celle déjà notée sur la ligne...
+    # ...sinon la transaction déjà notée sur la ligne...
     p3 = _paiement(s, t, session_id=None, tx_id="tx_ligne_3")
     lomi_lu.reponse = _lecture(p3, tx_id="tx_ligne_3")
     assert _envoyer(client, _enveloppe(event_id="e3", ref=p3.wapy_ref, tx_id="", session_id="")).status_code == 200
     assert lomi_lu.appels[-1] == {"session_id": "", "tx_id": "tx_ligne_3"}
-    # ...en dernier recours la session indiquée par l'événement.
+    # ...sinon la session (de la ligne, à défaut celle de l'événement).
     p4 = _paiement(s, t, session_id=None)
     lomi_lu.reponse = _lecture(p4, tx_id="tx_4")
     assert _envoyer(client, _enveloppe(event_id="e4", ref=p4.wapy_ref, tx_id="", session_id="cs_4")).status_code == 200
     assert lomi_lu.appels[-1] == {"session_id": "cs_4", "tx_id": ""}
+    # Transaction seulement devinée (objet sans marqueur de type) : jamais relue telle quelle.
+    p6 = _paiement(s, t, session_id="cs_6")
+    lomi_lu.reponse = _lecture(p6, tx_id="tx_6")
+    devinee = {"id": "e6", "event": "PAYMENT_SUCCEEDED", "timestamp": _maintenant(),
+               "data": {"id": "obj_sans_type", "metadata": {"wapy_ref": p6.wapy_ref}}}
+    assert _envoyer(client, devinee).status_code == 200
+    assert lomi_lu.appels[-1] == {"session_id": "cs_6", "tx_id": ""}
     v = sf()
-    assert [v.get(models.Payment, p.id).status for p in (p1, p2, p3, p4)] == ["completed"] * 4
+    assert [v.get(models.Payment, p.id).status for p in (p1, p2, p3, p4, p6)] == ["completed"] * 5
     v.close()
     assert alertes == []
 
@@ -572,7 +583,7 @@ def test_webhook_relecture_par_session_sans_transaction_note_celle_de_l_evenemen
     # L'objet session relu chez lomi ne porte pas de `transaction_id`.
     lomi_lu.reponse = _lecture(p, tx_id="")
     assert _envoyer(client, _enveloppe(event_id="evt_ok", ref=p.wapy_ref, tx_id="tx_evt")).status_code == 200
-    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": ""}]
+    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": "tx_evt"}]
     v = sf()
     assert (v.get(models.Payment, ident).status, v.get(models.Payment, ident).provider_tx_id) == ("completed", "tx_evt")
     v.close()
@@ -912,7 +923,7 @@ def test_webhook_echec_puis_succes_active_apres_relecture(sf, client, lomi_lu):
     assert _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref=p.wapy_ref)).status_code == 200
     lomi_lu.reponse = _lecture(p, tx_id="tx_ok")
     assert _envoyer(client, _enveloppe(event_id="evt_ok", ref=p.wapy_ref, tx_id="tx_ok")).status_code == 200
-    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": ""}]
+    assert lomi_lu.appels == [{"session_id": "cs_1", "tx_id": "tx_ok"}]
     v = sf()
     assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == ("completed", "tx_ok")
     assert v.get(models.Subscription, t.id).status == "active"
@@ -1042,3 +1053,49 @@ def test_webhook_lomi_environment_coherent_rien_a_journaliser(
         env["lomi_environment"] = annonce
     assert _envoyer(client, env).status_code == 200
     assert not [ligne for ligne in journal if "lomi_environment" in ligne]
+
+
+# --- La session n'est pas une preuve (I2) -------------------------------------------
+
+class _Rep:
+    def __init__(self, d, status=200):
+        self._d, self.status_code = d, status
+
+    def json(self):
+        return self._d
+
+
+def test_webhook_session_completed_sans_transaction_n_active_pas(sf, client, monkeypatch, alertes):
+    """Bout en bout avec le vrai `lire_paiement_verifie` : une session « completed »
+    qui répète nos montant, devise et référence ne prouve rien sans transaction."""
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, session_id="cs_1")
+    monkeypatch.setattr(lomi, "lire_paiement", lambda **k: (_ for _ in ()).throw(
+        AssertionError("lire_paiement ne doit plus servir au webhook")))
+    reponses = {"/checkout-sessions/cs_1": {"id": "cs_1", "status": "completed", "amount": p.amount,
+                                            "currency_code": "XOF", "metadata": {"wapy_ref": p.wapy_ref}}}
+    vus = []
+
+    def get(url, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        vus.append(chemin)
+        return _Rep(reponses[chemin])
+
+    monkeypatch.setattr(requests, "get", get)
+    corps = _corps(_enveloppe(ref=p.wapy_ref, tx_id="", session_id="cs_1"))
+    assert _poster(client, corps).status_code == 500
+    assert vus == ["/checkout-sessions/cs_1"]
+    _rien_n_a_bouge(sf, p, t)
+    # La session porte enfin sa transaction, `held` : toujours rien d'activé.
+    reponses["/checkout-sessions/cs_1"]["transaction_id"] = "tx_7"
+    reponses["/transactions/tx_7"] = {"transaction_id": "tx_7", "status": "held", "amount": p.amount,
+                                      "currency_code": "XOF", "metadata": {"wapy_ref": p.wapy_ref}}
+    assert _poster(client, corps).status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    # Transaction `completed` conforme : activation, transaction notée.
+    reponses["/transactions/tx_7"]["status"] = "completed"
+    assert _poster(client, corps).status_code == 200
+    v = sf()
+    assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == ("completed", "tx_7")
+    assert v.get(models.Subscription, t.id).status == "active"
