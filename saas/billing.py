@@ -1,4 +1,4 @@
-"""Abonnement des établissements à Wapy (facturation opérateur via GeniusPay).
+"""Abonnement des établissements à Wapy (facturation opérateur via lomi, GeniusPay en secours).
 
 - Essai gratuit de 30 jours à l'inscription (tout inclus) -> puis coupure si non payé.
 - Plans à fonctionnalités + add-ons à la carte (le prix s'ajoute, le service se
@@ -8,7 +8,12 @@
 C'est WAPY (l'opérateur) qui encaisse, avec SES clés GeniusPay (variables d'env,
 un seul compte marchand). Rien à voir avec un encaissement des clients finaux.
 """
+import logging
 import os
+
+from saas import lomi
+
+logger = logging.getLogger("wapy.saas")
 
 PERIOD_DAYS = 30
 TRIAL_DAYS = 30
@@ -243,7 +248,27 @@ def operator_webhook_secret() -> str:
     return os.environ.get("GENIUSPAY_WEBHOOK_SECRET", "").strip()
 
 
+FOURNISSEURS = ("lomi", "geniuspay")
+
+
+def provider_actif() -> str:
+    """Fournisseur des nouveaux paiements : `BILLING_PROVIDER` s'il est valide,
+    sinon lomi dès que ses clés sont posées, GeniusPay à défaut.
+
+    Bascule manuelle uniquement : jamais de changement automatique de fournisseur.
+    """
+    choix = os.environ.get("BILLING_PROVIDER", "").strip().lower()
+    if choix in FOURNISSEURS:
+        return choix
+    if choix:
+        logger.warning("BILLING_PROVIDER inconnu (%r) : choix par défaut", choix[:20])
+    return "lomi" if lomi.configure() else "geniuspay"
+
+
 def billing_enabled() -> bool:
+    """Vrai si le fournisseur ACTIF a ses clés (les clés de l'autre ne comptent pas)."""
+    if provider_actif() == "lomi":
+        return lomi.configure()
     c = operator_cfg()
     return bool(c.api_key and c.api_secret)
 

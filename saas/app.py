@@ -1373,7 +1373,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     # Webhook opérateur : GeniusPay notifie le paiement d'un abonnement -> activation.
     @app.post("/webhook/geniuspay")
     async def geniuspay_webhook(request: Request, s=Depends(db)):
-        from saas import billing, geniuspay
+        from saas import billing, geniuspay, paiement
         raw = (await request.body()).decode("utf-8")
         sig = request.headers.get("X-Webhook-Signature") or request.headers.get("X-GeniusPay-Signature") or ""
         ts = request.headers.get("X-Webhook-Timestamp") or request.headers.get("X-GeniusPay-Timestamp") or ""
@@ -1401,29 +1401,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 return {"status": "already-processed"}
             tid = int(meta.get("tenant_id") or (pay.tenant_id if pay else 0) or 0)
             tenant = s.get(models.Tenant, tid) if tid else None
-            sub = s.get(models.Subscription, tid) if tid else None
             if tenant:
-                if kind == "subscription" and meta.get("plan") in billing.PLANS:
-                    plan = meta["plan"]
-                    addons = [a for a in (meta.get("addons") or []) if a in billing.ADDONS]
-                    if not sub:
-                        sub = models.Subscription(tenant_id=tid)
-                        s.add(sub)
-                    sub.plan, sub.addons, sub.status = plan, addons, "active"
-                    sub.current_period_end = datetime.utcnow() + timedelta(days=billing.PERIOD_DAYS)
-                    tenant.plan, tenant.status = plan, "active"
-                    tenant.wapy_model = billing.entitlements_for(plan, addons)["model"] or tenant.wapy_model
-                elif kind == "upgrade" and sub and meta.get("plan") in billing.PLANS:
-                    # Passage au plan supérieur : on garde la période et les options.
-                    sub.plan = meta["plan"]
-                    tenant.plan = meta["plan"]
-                    tenant.wapy_model = billing.entitlements_for(sub.plan, sub.addons or [])["model"] or tenant.wapy_model
-                elif kind == "addon" and sub and meta.get("addon") in billing.ADDONS:
-                    # Ajout d'une option : débloquée immédiatement, même période.
-                    if meta["addon"] not in (sub.addons or []):
-                        sub.addons = (sub.addons or []) + [meta["addon"]]
-                if pay:
-                    pay.status = "completed"
+                # L'intention GeniusPay ne vit que dans ses métadonnées : elle prime
+                # sur les colonnes de la ligne. Règles d'application : saas/paiement.py.
+                addons = [meta.get("addon")] if kind == "addon" else (meta.get("addons") or [])
+                intent = {"kind": kind, "plan": meta.get("plan") or "", "addons": addons}
+                # Ligne jamais enregistrée : on applique quand même, sur une ligne
+                # transitoire qui n'est pas ajoutée à la session (rien d'écrit en plus).
+                cible = pay if pay is not None else models.Payment(
+                    tenant_id=tid, provider="geniuspay", reference=ref)
+                paiement.appliquer(s, cible, intent=intent)
                 s.commit()
         elif event in ("payment.failed", "payment.cancelled", "payment.refunded") and pay:
             pay.status = event.split(".")[1]
