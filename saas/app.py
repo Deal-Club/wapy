@@ -1273,7 +1273,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     def get_usage(tenant=Depends(current_tenant), s=Depends(db)):
         return {**usage.totals(s, tenant.id), "cout_ia": costs.detail_du_mois(s, tenant.id)}
 
-    # --- Abonnement de l'établissement à Wapy (facturation opérateur via GeniusPay) ---
+    # --- Abonnement de l'établissement à Wapy (facturation opérateur via lomi, GeniusPay en secours) ---
     def _entitlements(tenant, s):
         from saas import billing
         return billing.tenant_entitlements(s.get(models.Subscription, tenant.id))
@@ -1304,6 +1304,9 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         addons = [a for a in (body.addons or []) if a in billing.ADDONS]
         amount = billing.price_for(body.plan, addons)  # prix calculé côté serveur (jamais le client)
         label = billing.PLANS[body.plan]["label"]
+        if billing.provider_actif() == "lomi":
+            return _demarrer_lomi(tenant, s, "subscription", body.plan, addons, amount,
+                                  f"Abonnement Wapy {label}")
         try:
             res = geniuspay.create_payment(
                 billing.operator_cfg(), amount, f"Abonnement Wapy {label}",
@@ -1319,10 +1322,23 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         s.commit()
         return {"checkout_url": res.get("url", ""), "amount": amount}
 
+    def _demarrer_lomi(tenant, s, kind, plan, addons, amount, titre):
+        """Paiement lomi : ligne `Payment` validée avant l'appel (saas/paiement.py).
+
+        `amount` vient toujours de la grille, calculé par la route appelante."""
+        from saas import lomi, paiement
+        try:
+            return paiement.demarrer(s, tenant, kind, plan, addons, amount, titre, public_url=PUBLIC_URL)
+        except lomi.LomiError:
+            raise HTTPException(status_code=502, detail="Impossible de créer le paiement")
+
     def _start_payment(tenant, s, amount, description, meta):
         from saas import billing, geniuspay
         if not billing.billing_enabled():
             raise HTTPException(status_code=400, detail="Paiement non configuré par l'opérateur")
+        if billing.provider_actif() == "lomi":
+            addons = [meta["addon"]] if meta.get("addon") else []
+            return _demarrer_lomi(tenant, s, meta["kind"], meta.get("plan", ""), addons, amount, description)
         try:
             res = geniuspay.create_payment(
                 billing.operator_cfg(), amount, description, {},
@@ -1421,6 +1437,151 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             pay.status = event.split(".")[1]
             s.commit()
         return {"status": "ok"}
+
+    # Webhook opérateur lomi : signé (HMAC-SHA256 du corps brut), relu chez lomi,
+    # idempotent. Traitement synchrone (lomi coupe à ~4 s) : une seule relecture,
+    # à délai court ; 500 quand il faut que lomi rejoue, 200 sinon.
+    _EVENEMENTS_LOMI = ("PAYMENT_SUCCEEDED", "PAYMENT_FAILED")
+
+    def _cle_evenement(event_id: str) -> str:
+        """Clé de `webhook_events` (120 caractères au plus) : un id plus long est condensé."""
+        if len(event_id) <= 120:
+            return event_id
+        import hashlib
+        return "lomi:" + hashlib.sha256(event_id.encode()).hexdigest()
+
+    def _alerte_lomi(titre: str, ids: dict) -> None:
+        """Alerte immédiate (rien à valider) : identifiants seulement, échappés pour le HTML."""
+        from saas import paiement
+
+        def e(v):
+            return telegram._echapper((v or "?")[:120])
+
+        paiement.alerter(
+            f"⚠️ <b>Paiement lomi {titre}</b>\n"
+            f"Événement : {e(ids['event'])} ({e(ids['event_id'])})\n"
+            f"Réf. : {e(ids['ref'])} · session : {e(ids['session_id'])} · transaction : {e(ids['tx_id'])}\n"
+            "Rien n'a été appliqué : vérifier dans le tableau de bord lomi."
+        )
+
+    def _webhook_lomi(s, raw: bytes, signature: str, horodatage: str) -> dict:
+        import json as _json
+
+        from sqlalchemy import update
+        from sqlalchemy.exc import IntegrityError
+
+        from saas import lomi, paiement
+        # 1) Échec fermé : sans clé ni secret, rien n'est traité.
+        secret = lomi.webhook_secret()
+        if not lomi.configure() or not secret:
+            logger.error("Webhook lomi refusé : facturation lomi non configurée (clé, secret ou mode)")
+            raise HTTPException(status_code=503, detail="Paiement lomi non configuré")
+        # 2) Signature du corps brut (temps constant), puis fraîcheur.
+        if not lomi.verifier_signature(secret, raw, signature):
+            logger.warning("Webhook lomi refusé : signature invalide")
+            raise HTTPException(status_code=400, detail="Invalid signature")
+        if not lomi.recent(horodatage):
+            logger.warning("Webhook lomi refusé : horodatage absent ou périmé")
+            raise HTTPException(status_code=400, detail="Stale request")
+        try:
+            enveloppe = _json.loads(raw)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON")
+        # Type d'événement lu dans le corps signé, jamais dans l'en-tête X-Lomi-Event.
+        ids = lomi.extraire_identifiants(enveloppe)
+        evenement = ids["event"].strip().upper()
+        if evenement not in _EVENEMENTS_LOMI:
+            logger.info("Webhook lomi : événement %s ignoré (id %s)",
+                        evenement[:60] or "?", ids["event_id"][:120] or "?")
+            return {"received": True}
+        # 3) Événement déjà traité : rien à refaire.
+        cle = _cle_evenement(ids["event_id"]) if ids["event_id"] else ""
+        if cle and s.get(models.WebhookEvent, cle) is not None:
+            return {"received": True}
+        # 4) Rapprochement : notre référence, sinon la session, sinon la transaction.
+        pay = None
+        for colonne, valeur in ((models.Payment.wapy_ref, ids["ref"]),
+                                (models.Payment.provider_session_id, ids["session_id"]),
+                                (models.Payment.provider_tx_id, ids["tx_id"])):
+            if valeur:
+                pay = (s.query(models.Payment)
+                       .filter(models.Payment.provider == "lomi", colonne == valeur).first())
+                if pay is not None:
+                    break
+        if pay is not None and ids["ref"] and pay.wapy_ref != ids["ref"]:
+            pay = None  # identifiants contradictoires : jamais de rapprochement au hasard
+        if pay is None:
+            logger.warning("Webhook lomi : %s non rapproché (événement %s)", evenement, cle or "?")
+            _alerte_lomi("non rapproché", ids)
+            return {"received": True}
+        ident = pay.id
+
+        if evenement == "PAYMENT_SUCCEEDED":
+            if pay.status in paiement.TRANCHES:
+                issue = "deja_traite"  # ligne déjà tranchée : ni relecture ni nouvelle application
+            else:
+                # 5) Jamais de confiance à la notification : relecture chez lomi.
+                tx = ids["tx_id"] or pay.provider_tx_id or ""
+                sess = "" if tx else (pay.provider_session_id or ids["session_id"])
+                if not tx and not sess:
+                    logger.warning("Webhook lomi : paiement %s sans identifiant lomi à relire", ident)
+                    _alerte_lomi("invérifiable (aucun identifiant à relire)", ids)
+                    return {"received": True}
+                try:
+                    lecture = lomi.lire_paiement(tx_id=tx) if tx else lomi.lire_paiement(session_id=sess)
+                except lomi.LomiError as e:
+                    # Événement non enregistré : lomi rejouera.
+                    logger.error("Webhook lomi : relecture du paiement %s impossible (%s)", ident, e)
+                    raise HTTPException(status_code=500, detail="Relecture du paiement impossible")
+                # Écritures différées jusqu'au commit : un conflit d'unicité y est traité.
+                with s.no_autoflush:
+                    issue = paiement.traiter_lecture(s, pay, lecture)
+                if issue == "verrouille":
+                    # Un autre traitement tient la ligne. Noter l'événement ici pourrait
+                    # faire échouer, par unicité, le commit de celui qui active : lomi rejouera.
+                    s.rollback()
+                    raise HTTPException(status_code=500, detail="Paiement en cours de traitement")
+            logger.info("Webhook lomi : paiement %s, issue %s", ident, issue)
+        else:
+            # PAYMENT_FAILED : seule une ligne en attente se ferme, jamais une issue
+            # définitive. Mise à jour conditionnelle : sous un traitement concurrent,
+            # c'est la base qui relit le statut, pas la copie en mémoire.
+            fermees = s.execute(
+                update(models.Payment)
+                .where(models.Payment.id == ident, models.Payment.status == "pending")
+                .values(status="failed")
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            logger.info("Webhook lomi : échec signalé pour le paiement %s (%s)",
+                        ident, "ligne fermée" if fermees else "statut conservé")
+
+        # 6) Événement noté dans la MÊME transaction que l'issue.
+        if cle:
+            s.add(models.WebhookEvent(id=cle, provider="lomi"))
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()  # vide aussi la file d'alertes de la transaction annulée
+            if cle and s.get(models.WebhookEvent, cle) is not None:
+                logger.info("Webhook lomi : événement %s traité en parallèle", cle)
+                return {"received": True}
+            logger.error("Webhook lomi : paiement %s non enregistré (contrainte d'unicité)", ident)
+            paiement.alerter(f"⚠️ <b>Paiement lomi non enregistré</b>\nPaiement n°{ident} : "
+                             "conflit d'unicité en base, vérifier à la main.")
+            raise HTTPException(status_code=500, detail="Enregistrement impossible")
+        # 7) Alertes seulement après le commit.
+        paiement.envoyer_alertes(s)
+        return {"received": True}
+
+    @app.post("/webhook/lomi")
+    async def lomi_webhook(request: Request, s=Depends(db)):
+        raw = await request.body()  # octets bruts : la signature porte sur eux
+        # Relecture HTTP et base hors de la boucle d'événements.
+        return await run_in_threadpool(
+            _webhook_lomi, s, raw,
+            request.headers.get("X-Lomi-Signature") or "",
+            request.headers.get("X-Lomi-Timestamp") or "",
+        )
 
     # --- Rendez-vous / réservations ---
     @app.get("/api/bookings")

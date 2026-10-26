@@ -1,0 +1,649 @@
+"""Webhook lomi : signé (HMAC du corps brut), relu chez lomi, idempotent, échec fermé."""
+import hashlib
+import hmac
+import json
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import requests
+from fastapi.testclient import TestClient
+from sqlalchemy import event as sa_event
+from sqlalchemy.orm import sessionmaker
+
+from saas import billing, lomi, models, paiement
+from saas.app import create_app
+from saas.db import Base, make_engine
+
+WHSEC = "whsec_lomi_essai"
+CLE = "lomi_sk_test_abc"
+PERIODE = timedelta(days=billing.PERIOD_DAYS)
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", CLE)
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", WHSEC)
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+    monkeypatch.delenv("LOMI_API_BASE", raising=False)
+    monkeypatch.delenv("BILLING_PROVIDER", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def sans_reseau(monkeypatch):
+    def interdit(*a, **k):
+        raise AssertionError("appel réseau réel interdit en test")
+
+    monkeypatch.setattr(requests, "get", interdit)
+    monkeypatch.setattr(requests, "post", interdit)
+
+
+@pytest.fixture(autouse=True)
+def alertes(monkeypatch):
+    envoyees = []
+    monkeypatch.setattr(paiement.telegram, "envoyer", lambda texte, *a, **k: envoyees.append(texte) or True)
+    return envoyees
+
+
+@pytest.fixture
+def sf(tmp_path):
+    # Base sur fichier : une autre session ne voit que ce qui est réellement validé.
+    eng = make_engine(f"sqlite:///{(tmp_path / 'wapy.db').as_posix()}")
+    Base.metadata.create_all(eng)
+    yield sessionmaker(bind=eng, future=True)
+    eng.dispose()
+
+
+@pytest.fixture
+def client(sf):
+    return TestClient(create_app(session_factory=sf))
+
+
+class _Lomi:
+    """Faux `lomi.lire_paiement` : rend `reponse` (dict, exception ou fonction), note les appels."""
+
+    def __init__(self):
+        self.appels = []
+        self.reponse = None
+
+    def __call__(self, session_id="", tx_id=""):
+        self.appels.append({"session_id": session_id, "tx_id": tx_id})
+        r = self.reponse(session_id=session_id, tx_id=tx_id) if callable(self.reponse) else self.reponse
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+@pytest.fixture
+def lomi_lu(monkeypatch):
+    faux = _Lomi()
+    monkeypatch.setattr(lomi, "lire_paiement", faux)
+    return faux
+
+
+@pytest.fixture
+def journal():
+    """Journal de `wapy.saas`, capté sur le logger lui-même (propagation coupée par app.py)."""
+    lignes = []
+    fmt = logging.Formatter("%(levelname)s %(message)s")
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lignes.append(fmt.format(record))
+
+    lg = logging.getLogger("wapy.saas")
+    h, niveau = _H(), lg.level
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    yield lignes
+    lg.removeHandler(h)
+    lg.setLevel(niveau)
+
+
+# --- Données ----------------------------------------------------------------
+
+def _etablissement(s, statut="trial", plan="", addons=None, fin=None):
+    t = models.Tenant(name="Chez Awa", slug=f"chez-awa-{uuid.uuid4().hex[:6]}")
+    s.add(t)
+    s.flush()
+    s.add(models.Subscription(tenant_id=t.id, plan=plan, addons=list(addons or []),
+                              status=statut, current_period_end=fin))
+    s.commit()
+    return t
+
+
+def _paiement(s, tenant, kind="subscription", plan="pro", addons=None, amount=None,
+              status="pending", session_id="cs_1", tx_id=None):
+    if amount is None:
+        amount = billing.price_for(plan, addons) if kind == "subscription" else 5000
+    p = models.Payment(tenant_id=tenant.id, provider="lomi", kind=kind, plan=plan,
+                       addons=list(addons or []), amount=amount, currency="XOF", status=status,
+                       wapy_ref=uuid.uuid4().hex, provider_session_id=session_id,
+                       provider_tx_id=tx_id)
+    s.add(p)
+    s.commit()
+    return p
+
+
+def _lecture(p, **k):
+    lu = {"statut": "completed", "montant": p.amount, "devise": "XOF", "ref": p.wapy_ref,
+          "tx_id": "tx_1", "session_id": p.provider_session_id or ""}
+    lu.update(k)
+    return lu
+
+
+def _maintenant(decalage=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=decalage)).isoformat()
+
+
+def _enveloppe(event="PAYMENT_SUCCEEDED", event_id="evt_1", ref="", tx_id="tx_1", session_id="cs_1"):
+    data = {}
+    if tx_id:
+        data["transaction_id"] = tx_id
+    if session_id:
+        data["checkout_session_id"] = session_id
+    if ref:
+        data["metadata"] = {"wapy_ref": ref}
+    env = {"event": event, "timestamp": _maintenant(), "data": data, "lomi_environment": "test"}
+    if event_id:
+        env["id"] = event_id
+    return env
+
+
+def _signer(corps, secret=WHSEC):
+    """HMAC-SHA256 hexadécimal des octets EXACTS envoyés."""
+    return hmac.new(secret.encode(), corps, hashlib.sha256).hexdigest()
+
+
+def _corps(enveloppe):
+    return json.dumps(enveloppe, separators=(",", ":")).encode()
+
+
+def _poster(client, corps, signature=None, horodatage=None, en_tetes=None):
+    h = {"Content-Type": "application/json",
+         "X-Lomi-Signature": _signer(corps) if signature is None else signature,
+         "X-Lomi-Timestamp": _maintenant() if horodatage is None else horodatage}
+    if en_tetes is not None:
+        h = en_tetes
+    return client.post("/webhook/lomi", content=corps, headers=h)
+
+
+def _envoyer(client, enveloppe, **k):
+    return _poster(client, _corps(enveloppe), **k)
+
+
+def _rien_n_a_bouge(sf, p, t, statut_sub="trial", statut_paiement="pending"):
+    v = sf()
+    try:
+        assert v.get(models.Payment, p.id).status == statut_paiement
+        assert v.get(models.Subscription, t.id).status == statut_sub
+        assert v.query(models.WebhookEvent).count() == 0
+    finally:
+        v.close()
+
+
+# --- Signature, fraîcheur, configuration --------------------------------------
+
+def test_webhook_signature_invalide_400(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    for signature in (_signer(corps, "autre_secret"), _signer(corps, ""), "0" * 64, "pas-hex", ""):
+        r = _poster(client, corps, signature=signature)
+        assert r.status_code == 400 and r.json()["detail"] == "Invalid signature"
+    # En-tête de signature absent.
+    r = _poster(client, corps, en_tetes={"Content-Type": "application/json", "X-Lomi-Timestamp": _maintenant()})
+    assert r.status_code == 400 and r.json()["detail"] == "Invalid signature"
+    assert lomi_lu.appels == []
+    _rien_n_a_bouge(sf, p, t)
+
+
+def test_webhook_corps_modifie_400(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    env = _enveloppe(ref=p.wapy_ref)
+    corps = _corps(env)
+    signature = _signer(corps)
+    variantes = [
+        json.dumps(env).encode(),            # re-sérialisé : même JSON, autres octets
+        corps + b" ",                         # un octet ajouté
+        corps[:-1],                           # un octet retiré
+        corps.replace(b"tx_1", b"tx_2"),      # un octet changé
+    ]
+    for corps_modifie in variantes:
+        assert corps_modifie != corps
+        r = _poster(client, corps_modifie, signature=signature)
+        assert r.status_code == 400 and r.json()["detail"] == "Invalid signature"
+    assert lomi_lu.appels == []
+    _rien_n_a_bouge(sf, p, t)
+
+
+def test_webhook_horodatage_perime_400(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    for horodatage in (_maintenant(-600), _maintenant(+600), "pas une date", ""):
+        r = _poster(client, corps, horodatage=horodatage)
+        assert r.status_code == 400 and r.json()["detail"] == "Stale request"
+    r = _poster(client, corps, en_tetes={"Content-Type": "application/json", "X-Lomi-Signature": _signer(corps)})
+    assert r.status_code == 400 and r.json()["detail"] == "Stale request"
+    assert lomi_lu.appels == []
+    _rien_n_a_bouge(sf, p, t)
+
+
+@pytest.mark.parametrize("reglage", ["secret_absent", "secret_blanc", "cle_absente", "cle_live_en_sandbox"])
+def test_webhook_sans_secret_configure_refuse(sf, client, lomi_lu, alertes, monkeypatch, reglage):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    if reglage == "secret_absent":
+        monkeypatch.delenv("LOMI_WEBHOOK_SECRET")
+    elif reglage == "secret_blanc":
+        monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "   ")
+    elif reglage == "cle_absente":
+        monkeypatch.delenv("LOMI_SECRET_KEY")
+    else:
+        monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    # Échec fermé : ni la bonne signature, ni une signature à secret vide ne passent.
+    for signature in (_signer(corps), _signer(corps, ""), _signer(corps, "   ")):
+        r = _poster(client, corps, signature=signature)
+        assert r.status_code == 503
+    assert lomi_lu.appels == [] and alertes == []
+    _rien_n_a_bouge(sf, p, t)
+
+
+def test_webhook_secret_entoure_d_espaces_verifie_quand_meme(sf, client, lomi_lu, monkeypatch):
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", f"  {WHSEC} \n")
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    assert _envoyer(client, _enveloppe(ref=p.wapy_ref)).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"
+
+
+@pytest.mark.parametrize("corps", [b"{pas du json", b"\xff\xfe\x00\x01", b""])
+def test_webhook_json_invalide_400(sf, client, lomi_lu, corps):
+    r = _poster(client, corps)
+    assert r.status_code == 400 and r.json()["detail"] == "Invalid JSON"
+    assert lomi_lu.appels == []
+    assert sf().query(models.WebhookEvent).count() == 0
+
+
+# --- Traitement ---------------------------------------------------------------
+
+def test_webhook_succes_active_une_fois_et_repond_200(sf, client, lomi_lu, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, plan="pro", addons=["voice"])
+    lomi_lu.reponse = _lecture(p, tx_id="tx_9")
+    r = _envoyer(client, _enveloppe(ref=p.wapy_ref, tx_id="tx_9"))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    # Relu chez lomi par l'identifiant de transaction de l'événement.
+    assert lomi_lu.appels == [{"session_id": "", "tx_id": "tx_9"}]
+    v = sf()
+    pay = v.get(models.Payment, p.id)
+    assert (pay.status, pay.provider_tx_id) == ("completed", "tx_9")
+    sub = v.get(models.Subscription, t.id)
+    assert (sub.status, sub.plan, sub.addons) == ("active", "pro", ["voice"])
+    ev = v.get(models.WebhookEvent, "evt_1")
+    assert ev is not None and ev.provider == "lomi"
+    assert alertes == []
+
+
+def test_webhook_rejoue_cinq_fois_une_seule_activation(sf, client, lomi_lu):
+    s = sf()
+    fin = datetime.utcnow() + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="pro", fin=fin)
+    p = _paiement(s, t, plan="pro")
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    for _ in range(5):
+        r = _poster(client, corps)
+        assert r.status_code == 200 and r.json() == {"received": True}
+    assert len(lomi_lu.appels) == 1  # les rejeux sont écartés par l'id d'événement
+    v = sf()
+    assert v.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert v.query(models.WebhookEvent).count() == 1
+    v.close()
+
+    # La même notification sous de nouveaux identifiants : ligne déjà tranchée, rien
+    # de réappliqué, et pas même de relecture.
+    for i in range(4):
+        assert _envoyer(client, _enveloppe(event_id=f"evt_bis_{i}", ref=p.wapy_ref)).status_code == 200
+    v = sf()
+    assert v.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert v.get(models.Payment, p.id).status == "completed"
+    assert len(lomi_lu.appels) == 1
+
+
+def test_webhook_reference_inconnue_200_sans_activation_et_alerte(sf, client, lomi_lu, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    # Référence inconnue (et caractères HTML : l'alerte part en mode HTML).
+    r = _envoyer(client, _enveloppe(ref="ref<inconnue>", tx_id="tx_x", session_id="cs_x"))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert lomi_lu.appels == []
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+    assert "ref&lt;inconnue&gt;" in alertes[0] and "<inconnue>" not in alertes[0]
+    assert WHSEC not in alertes[0] and CLE not in alertes[0]
+    _rien_n_a_bouge(sf, p, t)
+
+    # Une référence connue d'une ligne GeniusPay ne rapproche pas un événement lomi.
+    s.add(models.Payment(tenant_id=t.id, provider="geniuspay", reference="GP-1", wapy_ref="ref_gp",
+                         amount=24900, status="pending"))
+    s.commit()
+    assert _envoyer(client, _enveloppe(event_id="evt_gp", ref="ref_gp", tx_id="", session_id="")).status_code == 200
+    assert len(alertes) == 2 and lomi_lu.appels == []
+
+    # Identifiants contradictoires : référence inconnue mais session d'une ligne existante.
+    assert _envoyer(client, _enveloppe(event_id="evt_c", ref="autre_ref", tx_id="", session_id="cs_1")).status_code == 200
+    assert len(alertes) == 3 and lomi_lu.appels == []
+
+    # Un échec non rapproché est signalé de même, rien n'est écrit.
+    assert _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref="inconnue")).status_code == 200
+    assert len(alertes) == 4
+    _rien_n_a_bouge(sf, p, t)
+
+
+def test_webhook_lecture_impossible_500_et_evenement_non_enregistre(sf, client, lomi_lu, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = lomi.LomiError("lomi injoignable (Timeout)")
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    r = _poster(client, corps)
+    assert r.status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    assert alertes == []
+
+    # lomi rejoue la même livraison : cette fois la relecture répond.
+    lomi_lu.reponse = _lecture(p)
+    r = _poster(client, corps)
+    assert r.status_code == 200 and r.json() == {"received": True}
+    v = sf()
+    assert v.get(models.Payment, p.id).status == "completed"
+    assert v.get(models.Subscription, t.id).status == "active"
+    assert v.get(models.WebhookEvent, "evt_1") is not None
+    assert len(lomi_lu.appels) == 2
+
+
+@pytest.mark.parametrize("evenement", ["REFUND_COMPLETED", "DISPUTE_CREATED", "SUBSCRIPTION_CREATED", ""])
+def test_webhook_evenement_inconnu_200(sf, client, lomi_lu, alertes, journal, evenement):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    r = _envoyer(client, _enveloppe(event=evenement, event_id="evt_x", ref=p.wapy_ref))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert lomi_lu.appels == [] and alertes == []
+    _rien_n_a_bouge(sf, p, t)
+    assert any("ignoré" in ligne for ligne in journal)
+
+
+def test_webhook_retrouve_le_paiement_par_session_puis_par_transaction(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    # Pas de référence dans l'événement : la session suffit.
+    p = _paiement(s, t, session_id="cs_A")
+    lomi_lu.reponse = _lecture(p, tx_id="tx_A")
+    r = _envoyer(client, _enveloppe(event_id="evt_A", ref="", session_id="cs_A", tx_id="tx_A"))
+    assert r.status_code == 200
+    assert lomi_lu.appels == [{"session_id": "", "tx_id": "tx_A"}]
+    assert sf().get(models.Payment, p.id).status == "completed"
+
+    # Ni référence ni session : l'identifiant de transaction déjà noté sur la ligne.
+    q = _paiement(s, t, kind="addon", addons=["booking"], session_id="cs_B", tx_id="tx_B")
+    r = _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_B", ref="", session_id="", tx_id="tx_B"))
+    assert r.status_code == 200
+    assert sf().get(models.Payment, q.id).status == "failed"
+
+
+def test_webhook_relit_par_transaction_connue_sinon_par_session(sf, client, lomi_lu, alertes):
+    s = sf()
+    t = _etablissement(s)
+    # Événement sans transaction : celle déjà notée sur la ligne...
+    p1 = _paiement(s, t, session_id="cs_1", tx_id="tx_connu")
+    lomi_lu.reponse = _lecture(p1, tx_id="tx_connu")
+    assert _envoyer(client, _enveloppe(event_id="e1", ref=p1.wapy_ref, tx_id="")).status_code == 200
+    assert lomi_lu.appels[-1] == {"session_id": "", "tx_id": "tx_connu"}
+    # ...sinon la session de la ligne...
+    p2 = _paiement(s, t, session_id="cs_2")
+    lomi_lu.reponse = _lecture(p2, tx_id="tx_2")
+    assert _envoyer(client, _enveloppe(event_id="e2", ref=p2.wapy_ref, tx_id="", session_id="")).status_code == 200
+    assert lomi_lu.appels[-1] == {"session_id": "cs_2", "tx_id": ""}
+    # ...sinon la session indiquée par l'événement (la ligne n'a pas reçu la sienne).
+    p3 = _paiement(s, t, session_id=None)
+    lomi_lu.reponse = _lecture(p3, tx_id="tx_3")
+    assert _envoyer(client, _enveloppe(event_id="e3", ref=p3.wapy_ref, tx_id="", session_id="cs_3")).status_code == 200
+    assert lomi_lu.appels[-1] == {"session_id": "cs_3", "tx_id": ""}
+    v = sf()
+    assert [v.get(models.Payment, p.id).status for p in (p1, p2, p3)] == ["completed"] * 3
+    v.close()
+    assert alertes == []
+
+    # Aucun identifiant lomi connu : impossible de relire, rien d'appliqué, opérateur prévenu.
+    p4 = _paiement(s, t, session_id=None)
+    n = len(lomi_lu.appels)
+    r = _envoyer(client, _enveloppe(event_id="e4", ref=p4.wapy_ref, tx_id="", session_id=""))
+    assert r.status_code == 200 and len(lomi_lu.appels) == n
+    assert len(alertes) == 1 and p4.wapy_ref in alertes[0]
+    v = sf()
+    assert v.get(models.Payment, p4.id).status == "pending"
+    assert v.get(models.WebhookEvent, "e4") is None
+
+
+def test_webhook_montant_different_anomalie_et_alerte_apres_commit(sf, client, lomi_lu, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    ident = p.id
+    vus = []
+
+    def envoyer(texte, *a, **k):
+        # Au moment où l'alerte part, l'issue et l'événement sont déjà validés en base.
+        autre = sf()
+        vus.append((texte, autre.get(models.Payment, ident).status,
+                    autre.get(models.WebhookEvent, "evt_1") is not None))
+        autre.close()
+        return True
+
+    monkeypatch.setattr(paiement.telegram, "envoyer", envoyer)
+    lomi_lu.reponse = _lecture(p, montant=p.amount - 1)
+    r = _envoyer(client, _enveloppe(ref=p.wapy_ref))
+    assert r.status_code == 200
+    assert len(vus) == 1
+    texte, statut, evenement_note = vus[0]
+    assert statut == "anomalie" and evenement_note
+    assert "Chez Awa" in texte
+    assert sf().get(models.Subscription, t.id).status == "trial"
+
+
+@pytest.mark.parametrize("notre_lecture_conforme", [True, False])
+def test_webhook_doublon_concurrent_200_une_seule_activation(sf, client, lomi_lu, alertes, notre_lecture_conforme):
+    """Deux livraisons du même événement en parallèle : pendant notre relecture,
+    l'autre valide l'activation ET l'événement. Notre commit heurte l'unicité de
+    `webhook_events` : rollback, 200, rien d'appliqué deux fois, et aucune alerte
+    issue de la transaction annulée."""
+    s = sf()
+    fin = datetime.utcnow() + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="pro", fin=fin)
+    p = _paiement(s, t, plan="pro")
+    ident = p.id
+    bonne = _lecture(p)
+
+    def concurrente(**k):
+        autre = sf()
+        q = autre.get(models.Payment, ident)
+        assert paiement.traiter_lecture(autre, q, bonne) == "completed"
+        autre.add(models.WebhookEvent(id="evt_1", provider="lomi"))
+        autre.commit()
+        autre.close()
+        return bonne if notre_lecture_conforme else dict(bonne, montant=1)
+
+    lomi_lu.reponse = concurrente
+    r = _envoyer(client, _enveloppe(ref=p.wapy_ref))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    v = sf()
+    assert v.get(models.Payment, ident).status == "completed"
+    assert v.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert v.query(models.WebhookEvent).count() == 1
+    assert alertes == []
+
+
+def test_webhook_conflit_d_unicite_500_alerte_et_rien_d_enregistre(sf, client, lomi_lu, alertes):
+    # lomi rend pour ce paiement une transaction déjà notée sur une autre ligne :
+    # rien n'est validé (ni activation ni événement), l'opérateur est prévenu.
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, session_id="cs_A", tx_id="tx_dup", status="completed")
+    p = _paiement(s, t, session_id="cs_B")
+    lomi_lu.reponse = _lecture(p, tx_id="tx_dup")
+    r = _envoyer(client, _enveloppe(ref=p.wapy_ref, tx_id="tx_dup", session_id="cs_B"))
+    assert r.status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non enregistré" in alertes[0]
+
+
+def test_webhook_ligne_tenue_ailleurs_500_sans_noter_l_evenement(sf, client, lomi_lu, monkeypatch):
+    # PostgreSQL, SKIP LOCKED : un autre traitement tient la ligne. Noter l'événement
+    # ici pourrait faire échouer, par unicité, le commit de celui qui active.
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    tenue = [True]
+    vrai = paiement._verrouiller
+    monkeypatch.setattr(paiement, "_verrouiller", lambda s, payment: None if tenue[0] else vrai(s, payment))
+    corps = _corps(_enveloppe(ref=p.wapy_ref))
+    assert _poster(client, corps).status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    tenue[0] = False  # le verrou est libéré ; lomi rejoue
+    assert _poster(client, corps).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"
+
+
+def test_webhook_sans_identifiant_d_evenement_reste_idempotent(sf, client, lomi_lu):
+    s = sf()
+    fin = datetime.utcnow() + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="pro", fin=fin)
+    p = _paiement(s, t, plan="pro")
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(event_id="", ref=p.wapy_ref))
+    for _ in range(3):
+        assert _poster(client, corps).status_code == 200
+    v = sf()
+    assert v.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert v.query(models.WebhookEvent).count() == 0
+
+
+def test_webhook_identifiant_d_evenement_trop_long_est_condense(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p)
+    corps = _corps(_enveloppe(event_id="e" * 300, ref=p.wapy_ref))
+    assert _poster(client, corps).status_code == 200
+    assert _poster(client, corps).status_code == 200
+    v = sf()
+    cles = [e.id for e in v.query(models.WebhookEvent).all()]
+    assert len(cles) == 1 and len(cles[0]) <= 120
+    assert len(lomi_lu.appels) == 1
+
+
+# --- PAYMENT_FAILED -------------------------------------------------------------
+
+def test_webhook_echec_ferme_une_ligne_en_attente(sf, client, lomi_lu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    corps = _corps(_enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref=p.wapy_ref))
+    for _ in range(2):
+        assert _poster(client, corps).status_code == 200
+    assert lomi_lu.appels == []
+    v = sf()
+    assert v.get(models.Payment, p.id).status == "failed"
+    assert v.get(models.Subscription, t.id).status == "trial"
+    assert v.get(models.WebhookEvent, "evt_f") is not None
+    v.close()
+
+    # Une nouvelle tentative réussie sur la même session : relue, elle active.
+    lomi_lu.reponse = _lecture(p)
+    assert _envoyer(client, _enveloppe(event_id="evt_ok", ref=p.wapy_ref)).status_code == 200
+    v = sf()
+    assert v.get(models.Payment, p.id).status == "completed"
+    assert v.get(models.Subscription, t.id).status == "active"
+
+
+@pytest.mark.parametrize("statut", ["completed", "anomalie", "deja_inclus", "failed", "expired", "refunded"])
+def test_webhook_echec_ne_reecrit_jamais_un_statut_definitif(sf, client, lomi_lu, statut):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, status=statut)
+    r = _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref=p.wapy_ref))
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert lomi_lu.appels == []
+    v = sf()
+    assert v.get(models.Payment, p.id).status == statut
+    assert v.get(models.WebhookEvent, "evt_f") is not None
+
+
+def test_webhook_echec_concurrent_ne_reecrit_pas_un_succes(sf, client, lomi_lu):
+    """L'échec est lu `pending`, mais le succès valide juste avant notre écriture :
+    la mise à jour conditionnelle (statut encore `pending`) ne touche à rien."""
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    ident = p.id
+    eng = s.get_bind()
+    fait = []
+
+    def avant(conn, cursor, statement, params, context, executemany):
+        if not fait and statement.lstrip().upper().startswith("UPDATE PAYMENTS"):
+            fait.append(True)
+            autre = sf()
+            autre.get(models.Payment, ident).status = "completed"
+            autre.commit()
+            autre.close()
+
+    sa_event.listen(eng, "before_cursor_execute", avant)
+    try:
+        r = _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref=p.wapy_ref))
+    finally:
+        sa_event.remove(eng, "before_cursor_execute", avant)
+    assert r.status_code == 200 and fait
+    assert sf().get(models.Payment, ident).status == "completed"
+
+
+# --- Journaux -------------------------------------------------------------------
+
+def test_webhook_ne_journalise_ni_secret_ni_corps(sf, client, lomi_lu, journal):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    marqueur = "MARQUEUR-CORPS-7f3a"
+    env = _enveloppe(ref=p.wapy_ref)
+    env["data"]["description"] = marqueur
+    corps = _corps(env)
+    _poster(client, corps, signature="0" * 64)                 # signature invalide
+    _poster(client, corps, horodatage=_maintenant(-900))       # périmé
+    lomi_lu.reponse = lomi.LomiError("lomi a répondu HTTP 503")
+    assert _poster(client, corps).status_code == 500           # relecture impossible
+    lomi_lu.reponse = _lecture(p, montant=1)
+    assert _poster(client, corps).status_code == 200           # anomalie
+    inconnu = _enveloppe(event_id="evt_i", ref="inconnue")
+    inconnu["data"]["description"] = marqueur
+    assert _envoyer(client, inconnu).status_code == 200        # non rapproché
+    assert journal
+    for ligne in journal:
+        assert WHSEC not in ligne and CLE not in ligne and marqueur not in ligne

@@ -44,10 +44,15 @@ def _cle() -> str:
     return _env("LOMI_SECRET_KEY")
 
 
+def webhook_secret() -> str:
+    """Secret de signature des webhooks, lu comme `configure()` (sans espaces)."""
+    return _env("LOMI_WEBHOOK_SECRET")
+
+
 def configure() -> bool:
     """Vrai si les secrets sont présents et le mode cohérent avec la clé."""
     cle = _cle()
-    if not cle or not _env("LOMI_WEBHOOK_SECRET"):
+    if not cle or not webhook_secret():
         return False
     mode = _mode()
     est_test = cle.startswith(PREFIXE_CLE_TEST)

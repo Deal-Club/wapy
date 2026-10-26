@@ -312,6 +312,18 @@ def test_espaces_retires_et_vide_equivaut_absent(monkeypatch):
     assert lomi.base_url() == "https://api.example"
 
 
+def test_secret_de_webhook_sans_espaces(monkeypatch):
+    # Même lecture que configure() : un secret collé avec des espaces vérifie quand même.
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "  whsec_abc \n")
+    assert lomi.webhook_secret() == "whsec_abc"
+    corps = b'{"a":1}'
+    assert lomi.verifier_signature(lomi.webhook_secret(), corps, _sig("whsec_abc", corps))
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "   ")
+    assert lomi.webhook_secret() == ""
+    monkeypatch.delenv("LOMI_WEBHOOK_SECRET")
+    assert lomi.webhook_secret() == ""
+
+
 @pytest.mark.parametrize("ident", ["../x", "a?b", "a/b", "a b", "é"])
 def test_identifiant_invalide_refuse_sans_appel(monkeypatch, ident):
     appels = _compte(monkeypatch)
