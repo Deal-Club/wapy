@@ -210,6 +210,134 @@ def test_extraire_identifiants_nominal():
         "event_id": "evt_1", "event": "PAYMENT_SUCCEEDED",
         "tx_id": "tx_1", "session_id": "cs_1", "ref": "ref-9"}
     env2 = {"id": "e", "event": "PAYMENT_FAILED",
-            "data": {"object": {"id": "tx_2", "metadata": {"wapy_ref": "r2"}}}}
+            "data": {"object": {"id": "tx_2", "object": "transaction", "metadata": {"wapy_ref": "r2"}}}}
     r = lomi.extraire_identifiants(env2)
     assert r["tx_id"] == "tx_2" and r["ref"] == "r2"
+
+
+# --- Durcissement (revue 1) ---
+
+@pytest.mark.parametrize("secret,sig", [
+    ("s", "é" * 64), ("s", b"abc"), (b"s", "abc"), (None, "abc"), (123, "abc"),
+    ("s", None), ("s", 5), ("s", "abc"), ("s", ""), ("", "abc"),
+])
+def test_signature_ne_leve_jamais(secret, sig):
+    assert lomi.verifier_signature(secret, b"corps", sig) is False
+
+
+def test_signature_majuscules_apres_normalisation():
+    corps = b"x"
+    assert lomi.verifier_signature("s", corps, "  " + _sig("s", corps).upper() + " ")
+
+
+def _compte(monkeypatch):
+    appels = []
+
+    def f(url, **kw):
+        appels.append(url)
+        return Rep({})
+
+    monkeypatch.setattr(requests, "get", f)
+    monkeypatch.setattr(requests, "post", f)
+    return appels
+
+
+def test_lecture_refusee_sans_cle_et_sans_appel(monkeypatch):
+    appels = _compte(monkeypatch)
+    monkeypatch.delenv("LOMI_SECRET_KEY")
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+    assert appels == []
+
+
+def test_lecture_refusee_cle_live_en_sandbox(monkeypatch):
+    appels = _compte(monkeypatch)
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+    assert appels == []
+
+
+@pytest.mark.parametrize("montant", [True, 4999.9, 0, -5, "abc", "5000", None])
+def test_creation_refuse_montant_invalide(monkeypatch, montant):
+    appels = _compte(monkeypatch)
+    with pytest.raises(lomi.LomiError):
+        lomi.create_checkout(montant, "t", "r", "https://ok", "https://ko")
+    assert appels == []
+
+
+def test_redirection_refusee(monkeypatch):
+    vus = []
+
+    def post(url, **kw):
+        vus.append(kw)
+        return Rep({}, 302)
+
+    def get(url, **kw):
+        vus.append(kw)
+        return Rep({}, 302)
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    with pytest.raises(lomi.LomiError):
+        lomi.create_checkout(5000, "t", "r", "https://ok", "https://ko")
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id="t")
+    assert len(vus) == 2 and all(kw["allow_redirects"] is False for kw in vus)
+
+
+def test_base_live_doit_etre_https(monkeypatch):
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    monkeypatch.setenv("LOMI_API_BASE", "http://api.example")
+    assert lomi.configure() is False
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.example")
+    assert lomi.configure() is True
+
+
+def test_espaces_retires_et_vide_equivaut_absent(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", "  lomi_sk_test_abc ")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", " whsec ")
+    monkeypatch.setenv("LOMI_ENV", " Sandbox ")
+    assert lomi.configure() is True
+    assert lomi._cle() == "lomi_sk_test_abc"
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "   ")
+    assert lomi.configure() is False
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec")
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    monkeypatch.setenv("LOMI_API_BASE", "   ")
+    assert lomi.configure() is False
+    monkeypatch.setenv("LOMI_API_BASE", " https://api.example/ ")
+    assert lomi.base_url() == "https://api.example"
+
+
+@pytest.mark.parametrize("ident", ["../x", "a?b", "a/b", "a b", "é"])
+def test_identifiant_invalide_refuse_sans_appel(monkeypatch, ident):
+    appels = _compte(monkeypatch)
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(tx_id=ident)
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement(session_id=ident)
+    assert appels == []
+
+
+def test_extraire_session_par_marqueur_de_type():
+    r = lomi.extraire_identifiants({"data": {"id": "cs_1", "object": "checkout_session"}})
+    assert r["session_id"] == "cs_1" and r["tx_id"] == ""
+    r = lomi.extraire_identifiants({"data": {"object": {"id": "cs_2", "type": "checkout_session"}}})
+    assert r["session_id"] == "cs_2" and r["tx_id"] == ""
+
+
+def test_extraire_transaction_par_marqueur_ou_famille():
+    r = lomi.extraire_identifiants({"data": {"id": "tx_1", "object": "transaction"}})
+    assert r["tx_id"] == "tx_1" and r["session_id"] == ""
+    r = lomi.extraire_identifiants({"event": "PAYMENT_SUCCEEDED", "data": {"id": "tx_2"}})
+    assert r["tx_id"] == "tx_2"
+
+
+def test_extraire_type_inconnu_ne_devine_pas():
+    r = lomi.extraire_identifiants({"event": "AUTRE", "data": {"id": "zz_1"}})
+    assert r["tx_id"] == "" and r["session_id"] == ""
+    r = lomi.extraire_identifiants({"data": {"id": "zz_1", "object": "mystere"}})
+    assert r["tx_id"] == "" and r["session_id"] == ""
