@@ -47,7 +47,7 @@ _INDETERMINES: set = set()
 # Mémoires du rattrapage, par identifiant de paiement (processus de l'API) :
 # - _GARDES_SIGNALES : jour de la dernière alerte « en attente depuis plus de 24 h » ;
 # - _DERNIERS_ESSAIS : instant de la dernière tentative (rotation, délais) ;
-# - _ERREURS_CONSECUTIVES : erreurs de suite, remis à zéro par une relecture réussie ;
+# - _ERREURS_CONSECUTIVES : erreurs de suite, remis à zéro par un commit réussi ;
 # - _ERREURS_SIGNALEES / _ERREURS_JOURNALISEES : jour de la dernière alerte, du
 #   dernier ERROR (les suivants du jour sont des WARNING).
 _GARDES_SIGNALES: dict = {}
@@ -328,9 +328,25 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
 
     # Contrôles passés : la transaction relue prime ; à défaut celle du webhook
     # signé, sans jamais remplacer une transaction déjà connue.
-    payment.provider_tx_id = (_texte(lecture.get("tx_id")) or payment.provider_tx_id
-                              or _texte(tx_signale) or None)
+    payment.provider_tx_id = (_tx_sur(payment, lecture.get("tx_id"), now) or payment.provider_tx_id
+                              or _tx_sur(payment, tx_signale, now) or None)
     return appliquer(s, payment, now)
+
+
+def _tx_sur(payment, v, now) -> str:
+    """Identifiant de transaction enregistrable, sinon "" (l'activation continue).
+
+    Même règle que `lomi.identifiant_sur` : 120 caractères au plus (taille de la
+    colonne : au-delà, le commit échouerait et la relecture serait rejouée sans
+    fin), jeu de caractères sûr. La valeur refusée n'est jamais journalisée.
+    """
+    v = _texte(v)
+    if not v or lomi.identifiant_sur(v):
+        return v
+    _avertir(payment, "tx_hors_format", now,
+             "Paiement %s : identifiant de transaction lomi hors format (%d caractères), non enregistré",
+             payment.id, len(v))
+    return ""
 
 
 def demarrer(s, tenant, kind: str, plan: str, addons: list, amount: int, titre: str,
@@ -422,22 +438,28 @@ def _delai_entre_essais(age: timedelta) -> timedelta:
 def _candidats(session_factory, now, limite: int) -> list:
     """(id, created_at, tenant_id) des lignes lomi `pending` depuis 5 min au moins.
 
-    Deux fenêtres de 10 x `limite` lignes, les plus anciennes d'abord : moins de
-    24 h, puis 24 h ou plus. Des lignes qui ne se ferment jamais (gardées, en
-    erreur), même nombreuses, ne cachent donc jamais une ligne récente.
+    Moins de 24 h : les 5 x `limite` plus récentes ET les 5 x `limite` plus
+    anciennes (sans doublon), pour qu'aucune ligne toute fraîche ni aucune ligne
+    près d'expirer ne soit cachée. 24 h ou plus : les 10 x `limite` plus anciennes.
+    Des lignes qui ne se ferment jamais (gardées, en erreur), même nombreuses, ne
+    cachent donc jamais une ligne récente.
     """
     P = models.Payment
     s = session_factory()
     try:
         base = (s.query(P.id, P.created_at, P.tenant_id)
-                .filter(P.provider == "lomi", P.status == "pending")
-                .order_by(P.created_at, P.id))
+                .filter(P.provider == "lomi", P.status == "pending"))
         seuil = now - RATTRAPAGE_EXPIRATION
-        fenetre = 10 * max(limite, 0)
-        recentes = base.filter(P.created_at <= now - RATTRAPAGE_AGE_MIN,
-                               P.created_at > seuil).limit(fenetre).all()
-        anciennes = base.filter(P.created_at <= seuil).limit(fenetre).all()
-        return [tuple(r) for r in recentes + anciennes]
+        demi = 5 * max(limite, 0)
+        recentes = base.filter(P.created_at <= now - RATTRAPAGE_AGE_MIN, P.created_at > seuil)
+        lignes = (recentes.order_by(P.created_at.desc(), P.id.desc()).limit(demi).all()
+                  + recentes.order_by(P.created_at, P.id).limit(demi).all()
+                  + base.filter(P.created_at <= seuil).order_by(P.created_at, P.id)
+                  .limit(2 * demi).all())
+        uniques = {}
+        for r in lignes:
+            uniques.setdefault(r[0], tuple(r))
+        return list(uniques.values())
     finally:
         _fermer(s)
 
@@ -517,7 +539,6 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
     # Aucune transaction de base ouverte pendant l'appel réseau ; la ligne est relue après.
     s.rollback()
     lecture = lire(session_id=sess) if sess else lire(tx_id=tx)
-    _ERREURS_CONSECUTIVES.pop(ident, None)  # relecture réussie
     lecture = lecture if isinstance(lecture, dict) else {}
     payment = s.get(models.Payment, ident)
     if payment is None or payment.status != "pending":
@@ -581,6 +602,9 @@ def _rattraper_un(session_factory, candidat, now, lire) -> "str | None":
         s = session_factory()
         cle = _rattraper_ligne(s, ident, now, lire)
         s.commit()
+        # Remis à zéro seulement ici : toute erreur après une relecture réussie
+        # (traitement, alerte, commit) compte comme les autres et peut escalader.
+        _ERREURS_CONSECUTIVES.pop(ident, None)
         if cle == "expire":
             logger.info("Paiement %s expiré par le rattrapage : plus de 24 h sans paiement chez lomi", ident)
             cle = "fermes"

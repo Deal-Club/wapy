@@ -42,6 +42,10 @@ def alertes(monkeypatch):
     # Mémoire « une alerte par paiement et par processus » : vierge à chaque test
     # (les bases de test réutilisent les mêmes identifiants).
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
+    # Mémoires « une fois par jour » et du rattrapage : vierges aussi, l'ordre des tests ne compte pas.
+    for memoire in ("_AVERTIS", "_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES"):
+        monkeypatch.setattr(paiement, memoire, {}, raising=False)
     return envoyees
 
 

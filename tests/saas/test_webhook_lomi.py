@@ -44,6 +44,10 @@ def alertes(monkeypatch):
     envoyees = []
     monkeypatch.setattr(paiement.telegram, "envoyer", lambda texte, *a, **k: envoyees.append(texte) or True)
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)  # « une alerte par processus » : vierge par test
+    # Mémoires « une fois par jour » et du rattrapage : vierges aussi, l'ordre des tests ne compte pas.
+    for memoire in ("_AVERTIS", "_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES"):
+        monkeypatch.setattr(paiement, memoire, {}, raising=False)
     return envoyees
 
 
@@ -596,6 +600,21 @@ def test_webhook_transaction_devinee_ou_douteuse_jamais_notee(sf, client, lomi_l
     v = sf()
     assert [(v.get(models.Payment, x.id).status, v.get(models.Payment, x.id).provider_tx_id) for x in (p, q)] == [
         ("completed", None), ("completed", None)]
+
+
+@pytest.mark.parametrize("tx", ["t" * 200, "tx 1", "tx_1\n"])
+def test_webhook_transaction_relue_hors_format_jamais_enregistree(sf, client, lomi_lu, tx):
+    # Colonne de 120 caractères : un identifiant plus long ferait échouer le commit
+    # (DataError sur PostgreSQL) et lomi rejouerait sans fin. Activation quand même.
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lomi_lu.reponse = _lecture(p, tx_id=tx)
+    assert _envoyer(client, _enveloppe(ref=p.wapy_ref, tx_id="")).status_code == 200
+    v = sf()
+    pay = v.get(models.Payment, p.id)
+    assert (pay.status, pay.provider_tx_id) == ("completed", None)
+    assert v.get(models.Subscription, t.id).status == "active"
 
 
 def test_webhook_transaction_deja_connue_jamais_remplacee(sf, client, lomi_lu):

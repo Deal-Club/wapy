@@ -897,6 +897,101 @@ def test_memoires_du_rattrapage_oublient_les_lignes_fermees(sf):
     assert set(paiement._GARDES_SIGNALES) == {gardee.id}
 
 
+# --- Échec après une lecture réussie, transaction hors format, fenêtre récente --------
+
+def _usine_en_panne(sf, panne):
+    """Sessions dont le commit lève OperationalError tant que `panne[0]` est vrai."""
+    from sqlalchemy.exc import OperationalError
+
+    def usine():
+        session = sf()
+        if panne[0]:
+            def commit_en_panne():
+                raise OperationalError("COMMIT", {}, Exception("base indisponible"))
+
+            session.commit = commit_en_panne
+        return session
+
+    return usine
+
+
+def test_echec_apres_une_lecture_reussie_compte_et_escalade(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(_lecture(p))
+    panne = [True]
+    usine = _usine_en_panne(sf, panne)
+    for heure in range(3):  # la relecture réussit, le commit échoue
+        assert paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=heure), lecteur=lire) == dict(VIDE, erreurs=1)
+        assert paiement._ERREURS_CONSECUTIVES[p.id] == heure + 1  # jamais remis à zéro par la relecture
+    impossibles = [a for a in alertes if IMPOSSIBLE in a]
+    assert len(impossibles) == 1 and "OperationalError" in impossibles[0] and f"n°{p.id} (" in impossibles[0]
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    # Commit enfin réussi : activation, compteur remis à zéro, pas de nouvelle alerte.
+    panne[0] = False
+    assert paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=3), lecteur=lire) == dict(VIDE, actives=1)
+    assert p.id not in paiement._ERREURS_CONSECUTIVES
+    assert len([a for a in alertes if IMPOSSIBLE in a]) == 1
+
+
+def test_un_commit_reussi_remet_le_compteur_a_zero(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur({"statut": "inconnu"})  # ligne gardée : elle reste en attente
+    panne = [True]
+    usine = _usine_en_panne(sf, panne)
+    for heure, en_panne in enumerate([True, True, False, True, True]):
+        panne[0] = en_panne
+        paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=heure), lecteur=lire)
+    assert paiement._ERREURS_CONSECUTIVES[p.id] == 2
+    assert [a for a in alertes if IMPOSSIBLE in a] == []  # jamais 3 échecs de suite
+
+
+@pytest.mark.parametrize("tx", ["t" * 121, "t" * 200, "tx 1", "tx_1\n", "tx/1"])
+def test_transaction_relue_hors_format_jamais_enregistree(sf, journal, tx):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lire = _Lecteur(_lecture(p, tx_id=tx))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:3] == ("completed", None, "active")  # activé quand même
+    avertis = [ligne for ligne in journal if ligne.startswith("WARNING") and "transaction" in ligne]
+    assert len(avertis) == 1 and tx.strip() not in avertis[0]
+
+
+def test_transaction_de_120_caracteres_enregistree(sf):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, tx_id="t" * 120))) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:2] == ("completed", "t" * 120)
+
+
+def test_fenetre_recente_ne_cache_jamais_une_ligne_toute_fraiche(sf):
+    """300 lignes en attente (10 min à 20 h), toutes déjà tentées, et un webhook
+    perdu tout frais (6 min) : il est relu dès le cycle suivant."""
+    s = sf()
+    t = _etablissement(s)
+    pas = (timedelta(hours=20) - timedelta(minutes=10)) / 299
+    lignes = [models.Payment(tenant_id=t.id, provider="lomi", kind="subscription", plan="pro",
+                             addons=[], amount=billing.price_for("pro", []), currency="XOF",
+                             status="pending", wapy_ref=uuid.uuid4().hex,
+                             provider_session_id=f"cs_vieux_{i}",
+                             created_at=MAINTENANT - timedelta(minutes=10) - pas * i)
+              for i in range(300)]
+    s.add_all(lignes)
+    s.commit()
+    frais = _paiement(s, t, age=timedelta(minutes=6))
+    # Régime établi : toutes les lignes ont été tentées il y a une minute.
+    paiement._DERNIERS_ESSAIS.update({p.id: MAINTENANT - timedelta(minutes=1) for p in lignes})
+    lire = _par_session({frais.provider_session_id: _lecture(frais)}, defaut={"statut": "pending"})
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)["actives"] == 1
+    assert lire.appels[0] == {"session_id": frais.provider_session_id, "tx_id": ""}
+    assert _en_base(sf, frais)[:3] == ("completed", "tx_1", "active")
+
+
 @pytest.mark.parametrize("brut", [None, "completed", ["completed"], 42])
 def test_relecture_qui_n_est_pas_un_dictionnaire_apres_24h_garde_la_ligne(sf, alertes, brut):
     s = sf()
