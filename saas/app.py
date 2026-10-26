@@ -1740,6 +1740,25 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
     def wa_qr(tenant=Depends(current_tenant)):
         return Response(content=wam.get_qr(tenant), media_type="image/png")
 
+    @app.post("/api/wa/pairing-code")
+    def wa_pairing_code(payload: dict, tenant=Depends(owner_tenant), user=Depends(current_user)):
+        """Liaison par code, sans second écran. `phone` : numéro WhatsApp avec indicatif."""
+        from saas import phone as _phone
+        _exiger_verification(user)
+        numero = _phone.digits(str(payload.get("phone", "")))
+        if not 8 <= len(numero) <= 15:
+            raise HTTPException(status_code=422, detail="numero-invalide")
+        if wam.get_status(tenant) != "SCAN_QR_CODE":
+            raise HTTPException(status_code=409, detail="session-pas-prete")
+        try:
+            code = wam.demander_code_liaison(tenant, numero)
+        except Exception:
+            logger.exception("Code de liaison non obtenu (tenant #%s)", tenant.id)
+            raise HTTPException(status_code=502, detail="code-indisponible")
+        if not code:
+            raise HTTPException(status_code=502, detail="code-indisponible")
+        return {"code": code}
+
     @app.get("/api/wa/health")
     def wa_health(tenant=Depends(current_tenant), s=Depends(db)):
         from saas.health import classify

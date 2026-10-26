@@ -118,6 +118,10 @@ class _FakeWa:
     def logout(self, tenant):
         self.started.append(("logout", tenant.id))
 
+    def demander_code_liaison(self, tenant, numero):
+        self.started.append(("code", numero))
+        return "9BH6-1SJC"
+
 
 def _token(client, verifie=True):
     r = client.post("/auth/signup", json={"email": "a@b.com", "password": "secret123", "resto_nom": "Chez Test"})
@@ -600,3 +604,37 @@ def test_upload_image_and_reject_non_image():
     assert r.status_code == 200 and r.json()["url"].startswith("/media/")
     r2 = c.post("/api/upload", files={"file": ("x.txt", b"hi", "text/plain")}, headers=_auth(tok))
     assert r2.status_code == 400
+
+
+def test_code_de_liaison_sans_second_ecran():
+    fake = _FakeWa()
+    c = TestClient(create_app(session_factory=_factory(), wa_module=fake))
+    tok = _token(c)
+    r = c.post("/api/wa/pairing-code", json={"phone": "+229 01 40 36 20 70"}, headers=_auth(tok))
+    assert r.status_code == 200 and r.json() == {"code": "9BH6-1SJC"}
+    assert ("code", "2290140362070") in fake.started  # chiffres seuls
+
+
+def test_code_de_liaison_refuse_un_numero_invalide():
+    c = TestClient(create_app(session_factory=_factory(), wa_module=_FakeWa()))
+    tok = _token(c)
+    r = c.post("/api/wa/pairing-code", json={"phone": "12ab"}, headers=_auth(tok))
+    assert r.status_code == 422 and r.json()["detail"] == "numero-invalide"
+
+
+def test_code_de_liaison_attend_que_la_session_soit_prete():
+    class _Pas_prete(_FakeWa):
+        def get_status(self, tenant):
+            return "WORKING"
+
+    c = TestClient(create_app(session_factory=_factory(), wa_module=_Pas_prete()))
+    tok = _token(c)
+    r = c.post("/api/wa/pairing-code", json={"phone": "22901403620"}, headers=_auth(tok))
+    assert r.status_code == 409 and r.json()["detail"] == "session-pas-prete"
+
+
+def test_code_de_liaison_exige_une_adresse_verifiee():
+    c = TestClient(create_app(session_factory=_factory(), wa_module=_FakeWa()))
+    tok = _token(c, verifie=False)
+    r = c.post("/api/wa/pairing-code", json={"phone": "22901403620"}, headers=_auth(tok))
+    assert r.status_code == 403

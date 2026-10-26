@@ -215,6 +215,20 @@ def get_qr(tenant) -> bytes:
     return r.content
 
 
+def demander_code_liaison(tenant, numero: str) -> str:
+    """Code à 8 caractères à saisir dans WhatsApp (« Lier avec le numéro de téléphone »).
+
+    Pour qui n'a qu'un téléphone : le QR code demande un second écran à scanner.
+    La session doit être en attente de liaison (SCAN_QR_CODE)."""
+    sname = session_name(tenant.id)
+    r = requests.post(
+        f"{WAHA_BASE_URL}/api/{sname}/auth/request-code",
+        json={"phoneNumber": numero}, headers=_headers(), timeout=40,
+    )
+    r.raise_for_status()
+    return (r.json() or {}).get("code", "")
+
+
 def list_sessions() -> list[dict]:
     """Liste toutes les sessions WAHA et leur statut (pour la supervision)."""
     r = requests.get(f"{WAHA_BASE_URL}/api/sessions", headers=_headers(), timeout=20)

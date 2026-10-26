@@ -247,6 +247,12 @@ export const api = {
   rejectSuggestion: (id: number) => req(`/api/suggestions/${id}/reject`, { method: "POST" }),
   waConnect: () => req("/api/wa/connect", { method: "POST" }),
   waStatus: () => req("/api/wa/status"),
+  waPairingCode: (phone: string) =>
+    req("/api/wa/pairing-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone }),
+    }),
   waQrBlobUrl: async () => {
     const res: Response = await req("/api/wa/qr");
     const blob = await res.blob();
