@@ -254,9 +254,11 @@ class _FauxLomi:
             o = reel.copie(reel.SESSION)
             o.update(checkout_session_id=sess, amount=montant, amount_xof=montant, metadata={"wapy_ref": ref})
             return o
-        self._rendez_vous()
         if chemin == "/transactions":
+            # 7e passe : la transaction trouvée dans la liste est relue par identifiant ;
+            # c'est cette relecture, la dernière avant la décision, qui passe la barrière.
             return reel.liste([self.transaction(t) for t in list(self.tx)])
+        self._rendez_vous()
         return self.transaction(chemin.rsplit("/", 1)[1])
 
 

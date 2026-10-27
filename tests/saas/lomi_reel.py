@@ -55,3 +55,31 @@ def liste(transactions, has_more=False, next_cursor=None, limit=50):
     """GET /transactions?limit=N -> 200 (filtres de session ignorés par lomi)."""
     return {"object": "list", "data": [copie(t) for t in transactions], "has_more": has_more,
             "next_cursor": next_cursor, "limit": limit}
+
+
+# --- Second paiement réel (27/10/2026) : une OPTION de 3 000 XOF payée par CARTE -----------
+# Le client a payé 3 404 (prix + frais) ; lomi a retenu 471.26 (frais standard + 2 % de
+# surcoût carte internationale à la charge du marchand) : net 2 932.74 < prix. La
+# transaction porte NOTRE `wapy_ref` et AUCUN `checkoutSessionId` (l'inverse de MTN).
+
+CARTE_TX_ID = "6dde04fe-0f7d-440e-8d75-8b25786138d3"
+CARTE_REF = "6a55f6a2f48e4c809b2b1a7fb77ffdbf"
+CARTE_PRIX = 3000  # option « suggestions »
+
+# GET /transactions/{transaction_id} -> 200 (seule lecture qui porte `environment`).
+CARTE = {"transaction_id": CARTE_TX_ID, "transaction_type": "payment", "description": "Option Wapy : Suggestions IA",
+         "metadata": {"wapy_ref": CARTE_REF, "card_brand": "visa", "card_last4": "4242", "card_country": "US",
+                      "is_international_card": True, "intl_fee_percentage": 2, "applied_intl_fee": 68.08,
+                      "original_fee_amount": 403.18, "stripe_charge_id": "ch_x", "credited_gross_amount_xof": 3404,
+                      "credited_net_amount_xof": 2932.74, "credited_fee_amount_xof": 471.26,
+                      "balance_updated": True, "test_balance_ledger": True},
+         "gross_amount": 3404, "fee_amount": 471.26, "net_amount": 2932.74, "fee_subcategory": "cards",
+         "currency_code": "XOF", "provider_code": "STRIPE", "payment_method_code": "CARDS", "status": "completed",
+         "environment": "test", "refunded_amount": 0, "public_id": "txn_x", "gross_amount_xof": 3404}
+
+
+def en_liste(tx):
+    """La même transaction vue dans GET /transactions : `environment` y vaut NULL."""
+    entree = copie(tx)
+    entree["environment"] = None
+    return entree

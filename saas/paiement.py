@@ -441,8 +441,9 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
 
     Issue : deja_traite | verrouille | attente | indetermine | failed | expired |
     refunded | anomalie | completed | deja_inclus. Échec fermé : seule une lecture
-    `completed` (d'une transaction) conforme active : devise XOF, montant net à
-    1 XOF près OU brut égal à celui de la ligne, transaction rattachée à la ligne par
+    `completed` (d'une transaction) conforme active : devise XOF, montant payé (brut)
+    entre le prix de la ligne et 1,5 x prix + 1000 (sans brut : net à 1 XOF près),
+    transaction rattachée à la ligne par
     notre référence OU par notre session, environnement de la transaction (s'il est
     donné) celui de LOMI_ENV, référence de la session (si elle est donnée) la nôtre.
 
@@ -501,10 +502,12 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
         # Ligne inexploitable (jamais pour une ligne ouverte par `demarrer`).
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Ligne de paiement sans référence ou sans montant : impossible à vérifier")
-    # Confirmé sur le sandbox (27/10/2026) : le client paie les frais en plus. Le net
-    # (`montant_net`, exact ; à défaut `montant`) est ce que Wapy reçoit, notre prix à
-    # l'arrondi près (9 900.02 pour 9 900) : 1 XOF de tolérance. Le brut
-    # (`montant_brut`) n'est le nôtre que si lomi ne prend pas de frais.
+    # Confirmé sur le sandbox (27/10/2026, MTN puis carte) : le client paie le prix PLUS
+    # des frais (brut, `montant_brut`) ; lomi retient ensuite ses frais sur ce brut, et le
+    # net (ce que Wapy reçoit) peut être sous le prix (carte internationale : 2 932.74
+    # pour 3 000, brut 3 404). On vérifie donc que le client a payé AU MOINS le prix :
+    # prix <= brut <= 1,5 x prix + 1000 (au-delà : anomalie, décision humaine). Sans brut,
+    # le net à 1 XOF près en tient lieu (ancienne règle).
     net = _montant_lu(lecture["montant_net"] if "montant_net" in lecture else lecture.get("montant"))
     brut = _montant_lu(lecture.get("montant_brut"))
     montants = [m for m in (net, brut) if m is not None]
@@ -536,9 +539,14 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     ecarts = []
     if devise != "XOF":
         ecarts.append(f"devise lue {telegram._echapper(devise)}")
-    if not ((net is not None and abs(net - payment.amount) <= 1) or brut == payment.amount):
+    if brut is not None:
+        montant_ok = payment.amount <= brut <= payment.amount * 1.5 + 1000
+    else:
+        montant_ok = net is not None and abs(net - payment.amount) <= 1
+    if not montant_ok:
         lus = " / ".join(_lisible(m) for m in montants)
-        ecarts.append(f"montant lu {lus} au lieu de {_lisible(payment.amount)}")
+        ecarts.append(f"montant lu {lus} au lieu de {_lisible(payment.amount)}"
+                      + (" (payé : brut, frais compris)" if brut is not None else ""))
     if ref_lue and ref != payment.wapy_ref:
         ecarts.append("référence différente")
     if sess_lue and sess != payment.provider_session_id:
@@ -554,6 +562,11 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     if ecarts:
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Paiement lu chez lomi non conforme : " + ", ".join(ecarts))
+    if net is not None and net < payment.amount - 1:
+        # Conforme (le client a payé au moins le prix) : les frais lomi dépassent le
+        # surcoût payé, c'est un coût pour Wapy, pas un manque de paiement. Journal seul.
+        logger.info("Paiement %s : frais lomi supérieurs au surcoût payé : Wapy reçoit %s pour un prix %s",
+                    payment.id, net, payment.amount)
     if rembourse > 0:
         # Transaction `completed` déjà remboursée (en partie ou en totalité) : jamais
         # d'activation automatique, l'opérateur décide (échec fermé, ligne relue).
@@ -910,7 +923,10 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
         # completed comptent aussi (une held ou pending empêche la fermeture).
         avec_echecs = (payment.created_at is not None
                        and now - payment.created_at > RATTRAPAGE_SESSION_EXPIREE)
-        lecture = lire(session_id=sess, tx_id=tx, depuis=payment.created_at, avec_echecs=avec_echecs)
+        # Notre référence aussi : un paiement par carte la porte, sans session (confirmé sur
+        # le sandbox, 27/10/2026).
+        lecture = lire(session_id=sess, tx_id=tx, depuis=payment.created_at, avec_echecs=avec_echecs,
+                       wapy_ref=payment.wapy_ref or "")
     _CYCLE["lectures_ok"].add(ident)  # lomi a répondu pour cette ligne (pas de 429)
     lecture = lecture if isinstance(lecture, dict) else {}
     payment = s.get(models.Payment, ident)

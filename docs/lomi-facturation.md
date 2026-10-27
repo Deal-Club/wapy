@@ -92,13 +92,67 @@ marque `# Confirmé sur le sandbox (27/10/2026)`.
   (existence, référence) : elle ne prouve jamais un paiement.
 - **Transaction** `GET /transactions/{transaction_id}` (200) : `transaction_id`,
   `status` (« completed »), `currency_code`, `environment` (« test » en sandbox),
-  `gross_amount`, `net_amount`, `fee_amount`. **Ni `amount` ni `wapy_ref`.** Le
-  lien vers notre ligne est `metadata.checkoutSessionId`, égal à
-  `payments.provider_session_id`.
-- **Frais à la charge du client** : `gross_amount` = prix + frais lomi (10 359
-  pour 9 900) ; `net_amount` = ce que Wapy reçoit, notre prix à l'arrondi près
-  (9 900.02). Wapy accepte le net à 1 XOF près, ou un brut égal au prix (lomi sans
-  frais). Tout autre montant : `anomalie`.
+  `gross_amount`, `net_amount`, `fee_amount`, `refunded_amount`. **Pas
+  d'`amount`.** Paiement MTN (`provider_code` « MTN ») : le lien vers notre ligne est
+  `metadata.checkoutSessionId`, égal à `payments.provider_session_id`, sans
+  `wapy_ref`.
+- **Paiement par carte** (second paiement réel, 27/10/2026 : une option de 3 000 XOF,
+  carte Visa de test internationale) : `provider_code` « STRIPE »,
+  `payment_method_code` « CARDS », `fee_subcategory` « cards » ; `metadata` porte
+  NOTRE `wapy_ref` et AUCUN `checkoutSessionId` (l'inverse de MTN), plus
+  `is_international_card`, `intl_fee_percentage` (2), `applied_intl_fee` (68.08),
+  `original_fee_amount` (403.18). Brut 3 404, frais 471.26, net 2 932.74. Les deux
+  rattachements (référence OU session) valent partout.
+- **Où se trouve quoi** : dans la liste (`GET /transactions?...`), les entrées portent
+  `metadata` (référence pour la carte, session pour MTN) mais `environment` y vaut
+  NULL ; seule la lecture par identifiant (`GET /transactions/{id}`) porte
+  `environment`, toutes les métadonnées et `refunded_amount`. Wapy ne se sert donc de
+  la liste que pour trouver l'identifiant, puis RELIT la transaction par identifiant :
+  c'est cette relecture qui décide.
+
+### Modèle de frais lomi et contrôle du montant
+
+D'après le tableau de bord lomi du 27/10/2026, page « Frais », plan « Tarification
+standard » (F CFA ; à revérifier si le plan change) :
+
+| Catégorie | Opération | Frais |
+|---|---|---|
+| Transactions | Mobile Money | 2,5 % + 200 |
+| Transactions | Cartes de crédit | 4,5 % + 250 |
+| En personne | TPE (POS) | 2 % |
+| En personne | Tap to Pay | 4,5 % + 250 |
+| Retraits | Mobile Money | gratuit |
+| Retraits | Banque bénéficiaire (UEMOA) | 2 % |
+| Retraits | Mobile Money bénéficiaire | 2 % |
+| Retraits | Banque internationale | 1 % + 3 500 |
+| Retraits | Banque locale (UEMOA) | 1 500 |
+| Retraits | Règlement instantané Nitro | 2 % |
+| Autres | Remboursement total | gratuit |
+| Autres | Remboursement partiel | 2 % |
+| Autres | Caution carte | 1 000 |
+| Autres | Conversion de devise | 3 % |
+| Autres | Rétrofacturation (chargeback) | 10 000 |
+
+Formule constatée sur les paiements réels : le client paie le brut
+`(prix + fixe) / (1 − pourcentage)`, arrondi à l'entier supérieur.
+
+- MTN : (9 900 + 200) / (1 − 0,025) = 10 358,97 -> 10 359 ; frais 458,98 ; net 9 900,02.
+- Carte : (3 000 + 250) / (1 − 0,045) ≈ 3 403,1 -> 3 404 ; frais standard 403,18.
+
+Pour MTN et une carte nationale, Wapy reçoit donc le prix (à quelques centimes près).
+Une carte INTERNATIONALE ajoute un surcoût de 2 % à la charge du marchand
+(`intl_fee_percentage` 2, `applied_intl_fee` 68,08 ; ce surcoût n'apparaît pas dans
+le tableau ci-dessus) : d'où un net de 2 932,74 pour un prix de 3 000 (−2,2 %). C'est un coût pour
+Wapy, pas un paiement insuffisant ; une rétrofacturation coûte 10 000 F CFA (risque
+propre aux cartes).
+
+**Règle du montant** (contrôle d'activation, sur le BRUT payé par le client) : une
+transaction `completed` en XOF est conforme si `gross_amount` est présent et
+`prix <= brut <= 1,5 × prix + 1000` (au-delà : `anomalie`, alerte, décision humaine ;
+en deçà : `anomalie`, le client a payé moins que le prix). Sans brut, le net à 1 XOF
+près du prix en tient lieu (ancienne règle) ; sans brut ni net : `relecture
+incomplète`. Un net inférieur au prix (frais lomi supérieurs au surcoût payé) n'est
+qu'un journal INFO « frais lomi supérieurs au surcoût payé », sans alerte.
 - **Liste** `GET /transactions?limit=N` (200) : `{"object": "list", "data": [...],
   "has_more": ..., "next_cursor": ..., "limit": N}`. Les filtres de session
   (`checkout_session_id`, `checkoutSessionId`, `session_id`) sont ignorés par
@@ -106,8 +160,11 @@ marque `# Confirmé sur le sandbox (27/10/2026)`.
   (rattrapage, ou webhook sans transaction) : la session, puis
   `GET /transactions?status=completed&type=payment&startDate=<création de la ligne
   moins 5 min>&limit=50`, au plus 3 pages ; Wapy revérifie lui-même statut, type
-  (« payment ») et `metadata.checkoutSessionId` (un filtre ignoré ne change que le
-  nombre d'entrées lues). Confirmé sur le sandbox (27/10/2026) : `startDate` au
+  (« payment ») et le rattachement : une entrée est celle de la ligne si
+  `metadata.checkoutSessionId` est sa session (MTN) OU si `metadata.wapy_ref` est sa
+  référence (carte) ; une référence vide ne correspond jamais (un filtre ignoré ne
+  change que le nombre d'entrées lues). La transaction trouvée est relue par
+  identifiant, qui décide. Confirmé sur le sandbox (27/10/2026) : `startDate` au
   format `AAAA-MM-JJTHH:MM:SSZ` avec `status=completed&type=payment` rend 200 et la
   bonne transaction ; `cursor=<next_cursor>` pagine (pages distinctes, `has_more`
   faux à la dernière) ; la liste va des plus récentes aux plus anciennes
@@ -291,7 +348,7 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 | Paiement lomi : ligne(s) expirée(s), session lomi terminée | lomi dit la session expirée, échouée ou annulée et la ligne a plus de 24 h sans transaction completed : recherche tronquée (règle (b)), ou transaction restée `pending` (règle des 24 h, après les alertes « transaction en cours »). La ligne est expirée (une alerte par cycle qui en expire, numéros seulement). Rien n'a été activé. Si un client a malgré tout payé, vérifier dans lomi et activer à la main. |
 | Rattrapage lomi saturé | Plus de lignes à relire qu'un cycle n'en sert (20 par cycle, budget de 30 s, ou plus de 2000 en attente). Toutes restent relues, les jamais relues d'abord, mais plus lentement. Une alerte par jour : chercher pourquoi tant de paiements restent en attente. |
 | Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable, y compris la relecture de la transaction qui sert à retrouver la ligne). Le client a peut-être payé. Une alerte par paiement (ou par transaction) et par jour. Vérifier dans lomi. |
-| Paiement à vérifier : anomalie | Montant (net à plus d'1 XOF du prix et brut différent), devise, référence, session, référence de la session ou environnement de la transaction différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
+| Paiement à vérifier : anomalie | Montant (brut payé sous le prix ou au-delà de 1,5 × prix + 1000 ; sans brut, net à plus d'1 XOF du prix), devise, référence, session, référence de la session ou environnement de la transaction différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
 | Paiement à vérifier : deja_inclus | Option déjà incluse dans la formule du client. Rembourser, ou créditer. |
 | Paiement à vérifier : relecture incomplète (indetermine) | lomi n'a pas donné la référence ou la session, le montant ou la devise de la transaction, ou un environnement inconnu ; ou lomi montre plusieurs transactions `completed` distinctes pour la même session (double paiement possible : vérifier et rembourser) ; ou la transaction est remboursée en partie (« décision manuelle » : activer ou non à la main). La ligne reste en attente et est relue ; si l'alerte persiste, regarder le paiement chez lomi. Peut signaler un champ à corriger dans `lire_paiement_verifie`. |
 | Paiement lomi : signaux contradictoires | Succès annoncé, échec relu sur la transaction (webhook), ou ligne fermée par le rattrapage après un succès signé (« client peut-être payé »). Rien d'appliqué : vérifier dans lomi. |
@@ -361,6 +418,11 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 - **Recherches incomplètes répétées** : lignes plus anciennes qu'environ 150 paiements
   `completed` (voir « Recherche tronquée ») ; les clore à la main si lomi les montre
   sans paiement.
+- **Ligne classée `anomalie` à tort** (par exemple l'option payée par carte du
+  27/10/2026, jugée avant la règle du montant sur le brut) : après vérification dans
+  le tableau de bord lomi, la remettre en attente,
+  `UPDATE payments SET status='pending' WHERE id=<id>;`, puis attendre le rattrapage
+  (5 à 7 minutes au plus) : il la relit et l'active si elle est conforme.
 
 ## Tests de concurrence PostgreSQL
 

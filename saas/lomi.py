@@ -470,13 +470,19 @@ def _avant(brute: dict, seuil: "datetime | None") -> bool:
 
 
 def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
-                             filtres: "dict | None" = None, par_id: "dict | None" = None) -> tuple:
+                             filtres: "dict | None" = None, par_id: "dict | None" = None,
+                             wapy_ref: str = "") -> tuple:
     """(transactions normalisées de la session, recherche tronquée, completed sans
     identifiant), lues dans GET /transactions.
 
     Confirmé sur le sandbox (27/10/2026) : la session ne donne pas sa transaction et
     la liste ignore les filtres de session (`checkout_session_id`, `checkoutSessionId`,
-    `session_id`) : elle est filtrée ICI, sur metadata.checkoutSessionId.
+    `session_id`) : elle est filtrée ICI. Une entrée est celle de la ligne si
+    `metadata.checkoutSessionId` est notre session (paiement MTN) OU si
+    `metadata.wapy_ref` est notre référence (paiement par carte, confirmé sur le
+    sandbox : notre référence et aucune session) ; une référence vide ne correspond
+    jamais. Un identifiant de transaction hors format n'est jamais gardé (il servirait
+    de chemin d'URL à la relecture) : l'entrée compte comme « sans identifiant ».
     Dédoublonnées par `transaction_id` (une page rendue deux fois, un curseur ignoré
     ou tournant ne font jamais un « double paiement ») ; une même transaction vue deux
     fois garde son état le plus avancé, et à rang égal la copie la plus restrictive.
@@ -521,9 +527,11 @@ def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
                 if not _est_paiement(brute):
                     continue
                 tx = _transaction(brute)
-                if tx["session_id"] != session_id:
+                par_session = bool(session_id) and tx["session_id"] == session_id
+                par_ref = bool(wapy_ref) and tx["ref"] == wapy_ref
+                if not (par_session or par_ref):
                     continue
-                if not tx["tx_id"]:
+                if not identifiant_sur(tx["tx_id"]):
                     completed_sans_id = completed_sans_id or tx["statut"] == "completed"
                     continue
                 deja = par_id.get(tx["tx_id"])
@@ -543,8 +551,23 @@ def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
     return list(par_id.values()), True, completed_sans_id
 
 
+def _transaction_par_id(tx_id: str) -> "dict | None":
+    """GET /transactions/{tx_id}, normalisée. La transaction rendue doit être celle
+    demandée (sinon LomiError) ; pas un paiement (`transaction_type`) : None.
+    Confirmé sur le sandbox (27/10/2026) : seule cette lecture porte `environment`
+    (NULL dans la liste), toutes les métadonnées et `refunded_amount`."""
+    o = _deballer(_get(f"/transactions/{tx_id}"))
+    lu = _txt(o.get("transaction_id"))
+    if lu and lu != tx_id:
+        # Jamais une autre transaction que celle demandée (ni décidée ni notée).
+        raise LomiError("lomi a rendu une autre transaction que celle demandée")
+    if not _est_paiement(o):
+        return None  # pas un paiement : rien à conclure ni à noter
+    return _transaction(o, tx_id)
+
+
 def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "datetime | None" = None,
-                          avec_echecs: bool = False) -> dict:
+                          avec_echecs: bool = False, wapy_ref: str = "") -> dict:
     """Relecture qui fait foi : la décision vient TOUJOURS de la transaction.
 
     Sur une session, montant, devise et référence ne sont que l'écho de NOTRE
@@ -566,8 +589,12 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
     identifiant pour la session). `depuis` : création de la ligne (`startDate` de la
     liste et arrêt anticipé de la pagination, voir `_transactions_de_session`).
     `avec_echecs` (ligne de plus de 2 h) : sans transaction completed, la liste est
-    relue sans filtre de statut (held, pending, failed). Une limite de débit (429) lève
-    LomiLimiteError.
+    relue sans filtre de statut (held, pending, failed). `wapy_ref` (notre référence) :
+    une entrée de la liste qui la porte est aussi celle de la ligne (paiement par
+    carte). La transaction trouvée dans la liste est RELUE par identifiant : c'est
+    cette relecture qui est normalisée et qui décide (la liste ne sert qu'à trouver
+    l'identifiant). Une limite de débit (429) lève LomiLimiteError, toute autre erreur
+    de lecture LomiError.
     """
     if not configure():
         raise LomiError("lomi non configuré")
@@ -582,14 +609,8 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
             "completed_sans_id": False}
     if tx_id:
         # Confirmé sur le sandbox (27/10/2026) : GET /transactions/{transaction_id}.
-        o = _deballer(_get(f"/transactions/{tx_id}"))
-        lu = _txt(o.get("transaction_id"))
-        if lu and lu != tx_id:
-            # Jamais une autre transaction que celle demandée (ni décidée ni notée).
-            raise LomiError("lomi a rendu une autre transaction que celle demandée")
-        if not _est_paiement(o):
-            return dict(vide, source="transaction")  # pas un paiement : rien à conclure ni à noter
-        return dict(vide, **_transaction(o, tx_id), source="transaction")
+        relue = _transaction_par_id(tx_id)
+        return dict(vide, source="transaction") if relue is None else dict(vide, **relue, source="transaction")
     # Confirmé sur le sandbox (27/10/2026) : GET /checkout-sessions/{checkout_session_id},
     # `status` et notre `metadata.wapy_ref` ; aucun identifiant de transaction.
     session = _deballer(_get(f"/checkout-sessions/{session_id}"))
@@ -607,7 +628,9 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
         except (ValueError, OverflowError):
             pass  # date hors bornes : sans `startDate`, la liste reste lue (bornée à 3 pages)
     par_id = {}
-    _trouvees, tronquee, completed_sans_id = _transactions_de_session(session_id, depuis, filtres, par_id)
+    wapy_ref = wapy_ref if isinstance(wapy_ref, str) else ""
+    _trouvees, tronquee, completed_sans_id = _transactions_de_session(session_id, depuis, filtres, par_id,
+                                                                      wapy_ref)
     if (not any(tx["statut"] == "completed" for tx in par_id.values()) and statut_session != "completed"
             and (statut_session == "failed" or avec_echecs)):
         # Seconde requête, sans filtre de statut, seulement quand un échec ou une attente
@@ -617,16 +640,21 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
         # au filtre `completed`) ; à 24 h, pending expire la ligne, failed la ferme.
         # Session payée : jamais fermée, inutile.
         sans_statut = {k: v for k, v in filtres.items() if k != "status"}
-        _t, tronquee_2, sans_id_2 = _transactions_de_session(session_id, depuis, sans_statut, par_id)
+        _t, tronquee_2, sans_id_2 = _transactions_de_session(session_id, depuis, sans_statut, par_id, wapy_ref)
         tronquee, completed_sans_id = tronquee or tronquee_2, completed_sans_id or sans_id_2
     trouvees = list(par_id.values())
     vide.update(tronquee=tronquee, completed_sans_id=completed_sans_id)
     if not trouvees:
         return dict(vide, source="liste_tronquee" if tronquee else "session")
     if sum(1 for tx in trouvees if tx["statut"] == "completed") > 1:
-        # Deux encaissements distincts pour une session : rien n'est deviné, l'opérateur décide.
+        # Deux encaissements distincts pour la ligne (par l'une ou l'autre clé) : rien
+        # n'est deviné, l'opérateur décide.
         return dict(vide, source="transactions", ambigu=True)
-    return dict(vide, **min(trouvees, key=_rang), source="transaction", par_liste=True)
+    # La liste a trouvé l'identifiant ; la transaction RELUE par identifiant décide.
+    relue = _transaction_par_id(min(trouvees, key=_rang)["tx_id"])
+    if relue is None:
+        return dict(vide, source="transactions")  # la liste disait un paiement, la relecture non
+    return dict(vide, **relue, source="transaction", par_liste=True)
 
 
 def verifier_signature(secret: str, corps: bytes, signature: str) -> bool:

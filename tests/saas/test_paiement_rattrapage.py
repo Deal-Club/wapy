@@ -1220,10 +1220,14 @@ class _RepReelle:
         return reel.copie(self._d)
 
 
+RELECTURES = []  # relectures par identifiant servies par `_lomi_reel`
+
+
 def _lomi_reel(monkeypatch, pages, session=None):
     """Faux GET avec les vraies réponses : la session (`session`, sinon la réelle), puis
     les pages de la liste (par curseur) ; note (chemin, curseur)."""
     vus = []
+    RELECTURES.clear()
 
     def get(url, params=None, **kw):
         chemin = url[len(lomi.SANDBOX_BASE):]
@@ -1233,6 +1237,14 @@ def _lomi_reel(monkeypatch, pages, session=None):
             return _RepReelle(reel.SESSION if session is None else session)
         if chemin == "/transactions":
             return _RepReelle(pages[curseur])
+        if chemin.startswith("/transactions/"):
+            # 7e passe : la transaction trouvée dans la liste est relue par identifiant.
+            tx_id = chemin.rsplit("/", 1)[1]
+            RELECTURES.append(tx_id)
+            for page in pages.values():
+                for entree in page.get("data", []):
+                    if entree.get("transaction_id") == tx_id:
+                        return _RepReelle(entree)
         raise AssertionError(f"chemin inattendu {chemin}")
 
     monkeypatch.setattr(requests, "get", get)
@@ -1253,13 +1265,14 @@ def test_reel_paiement_12_active_par_le_rattrapage_une_seule_fois(sf, monkeypatc
                                    "cur_2": reel.liste([reel.TRANSACTION])})
     # Vrai `lomi.lire_paiement_verifie` (aucun lecteur de test).
     assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    # 7e passe : la transaction trouvée dans la liste est relue par identifiant, qui décide.
     assert vus == [(f"/checkout-sessions/{reel.SESSION_ID}", None), ("/transactions", None),
-                   ("/transactions", "cur_2")]
+                   ("/transactions", "cur_2"), (f"/transactions/{reel.TX_ID}", None)]
     assert _en_base(sf, p) == ("completed", reel.TX_ID, "active", fin + PERIODE)
     assert alertes == []
     # Cycles suivants : la ligne n'est plus relue, rien n'est réappliqué.
     assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=3)) == VIDE
-    assert len(vus) == 3
+    assert len(vus) == 4
     assert _en_base(sf, p) == ("completed", reel.TX_ID, "active", fin + PERIODE)
     # Le webhook rejoué ensuite (transaction seule) : ligne déjà tranchée, 200, rien de plus.
     vus_webhook = []
@@ -1608,13 +1621,15 @@ def test_r3_rattrapage_passe_la_date_de_la_ligne_a_la_relecture(sf, monkeypatch)
 
     paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
     par_session = {v[0]: v for v in vus}
-    assert par_session[reel.SESSION_ID][2] == {"depuis": p.created_at, "avec_echecs": False}
+    assert par_session[reel.SESSION_ID][2] == {"depuis": p.created_at, "avec_echecs": False,
+                                                "wapy_ref": reel.REF}  # 7e passe : la référence aussi
     assert par_session[q.provider_session_id][2] == {}  # transaction connue : lue par son identifiant
     # Ligne de 24 h ou plus : les transactions non completed sont aussi demandées.
     vus.clear()
     paiement._DERNIERS_ESSAIS.clear()
     paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1), lecteur=lire)
-    assert {v[0]: v for v in vus}[reel.SESSION_ID][2] == {"depuis": p.created_at, "avec_echecs": True}
+    assert {v[0]: v for v in vus}[reel.SESSION_ID][2] == {"depuis": p.created_at, "avec_echecs": True,
+                                                         "wapy_ref": reel.REF}
 
 
 # --- Confirmé par le support lomi (27/10/2026) : limite de débit (429) -------------------------
@@ -1810,6 +1825,8 @@ def test_r4_session_expiree_lomi_applique_le_filtre_completed(sf, monkeypatch, a
         chemin = url[len(lomi.SANDBOX_BASE):]
         if chemin.startswith("/checkout-sessions/"):
             return _RepReelle(_session("expired"))
+        if chemin.startswith("/transactions/"):  # 7e passe : relecture par identifiant
+            return _RepReelle(next(x for x in txs if x["transaction_id"] == chemin.rsplit("/", 1)[1]))
         params = dict(params or {})
         listes.append(params)
         return _RepReelle(reel.liste([x for x in txs if "status" not in params or x["status"] == params["status"]]))
@@ -2035,3 +2052,53 @@ def test_r6_un_echec_autre_qu_un_429_n_ajoute_pas_la_ligne(sf, alertes):
     for m in (0, 2, 4):
         paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=m), lecteur=lire)
     assert paiement._LIMITE_DEBIT["lignes"] == {a.id} and b.id not in paiement._LIMITE_DEBIT["lignes"]
+
+
+
+# --- Revue, 7e passe : option payée par carte, retrouvée par le rattrapage ----------------------
+
+def test_r7_option_par_carte_activee_par_le_rattrapage(sf, monkeypatch, alertes):
+    """Le second paiement réel : option de 3 000 XOF par carte, webhook perdu. La liste
+    (environment NULL) la trouve par notre `wapy_ref` (pas de checkoutSessionId), la
+    relecture par identifiant (environment « test ») décide : activée une fois."""
+    s = sf()
+    fin = MAINTENANT + timedelta(days=9)
+    t = _etablissement(s, statut="active", plan="essentiel", fin=fin)
+    p = _paiement(s, t, kind="addon", plan="", addons=["suggestions"], amount=billing.ADDONS["suggestions"]["price"],
+                  session_id="cs_carte", age=timedelta(minutes=8))
+    p.wapy_ref = reel.CARTE_REF
+    s.commit()
+    vus = []
+
+    def get(url, params=None, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        vus.append(chemin)
+        if chemin == "/checkout-sessions/cs_carte":
+            return _RepReelle(dict(reel.copie(reel.SESSION), checkout_session_id="cs_carte",
+                                   metadata={"wapy_ref": reel.CARTE_REF}))
+        if chemin == "/transactions":
+            return _RepReelle(reel.liste([reel.en_liste(reel.CARTE), reel.en_liste(reel.TRANSACTION)]))
+        if chemin == f"/transactions/{reel.CARTE_TX_ID}":
+            return _RepReelle(reel.CARTE)
+        raise AssertionError(f"chemin inattendu {chemin}")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    assert vus == ["/checkout-sessions/cs_carte", "/transactions", f"/transactions/{reel.CARTE_TX_ID}"]
+    v = sf()
+    assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == (
+        "completed", reel.CARTE_TX_ID)
+    assert v.get(models.Subscription, t.id).addons == ["suggestions"]
+    v.close()
+    assert alertes == []
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=3)) == VIDE  # une seule fois
+
+
+def test_r7_rattrapage_mtn_relu_par_identifiant(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(minutes=10))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.en_liste(reel.TRANSACTION)])})
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    assert RELECTURES == [reel.TX_ID]
+    assert _en_base(sf, p)[:2] == ("completed", reel.TX_ID)

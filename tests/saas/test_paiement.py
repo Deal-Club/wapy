@@ -751,7 +751,8 @@ def test_rattachement_de_la_transaction(sf, alertes, ref, session, issue):
 
 
 @pytest.mark.parametrize("montant, brut, issue", [
-    ("LIGNE", 0, "completed"), (0, "LIGNE", "completed"), ("LIGNE", 99999, "completed"),
+    ("LIGNE", 0, "completed"), (0, "LIGNE", "completed"),
+    ("LIGNE", 99999, "anomalie"),  # 7e passe : brut présent, il seul compte (99999 > 1,5 x prix + 1000)
     (99999, "LIGNE", "completed"), (99999, 88888, "anomalie"), (0, 0, "indetermine"),
     (99999, 0, "anomalie"),
 ])
@@ -868,10 +869,10 @@ def test_reel_lecture_de_la_vraie_transaction_active(sf, monkeypatch, alertes):
     (9901.0, 10359, "completed"),
     (0, 9900, "completed"),          # lomi sans frais : le brut est notre prix
     (9900, 9900, "completed"),
-    (9000, 9100, "anomalie"),        # présent et différent des deux
-    (9898.9, 10359, "anomalie"),     # plus d'1 XOF d'écart
-    (9000, 0, "anomalie"),
-    (0, 10359, "anomalie"),
+    (9000, 9100, "anomalie"),        # brut sous le prix
+    (9898.9, 10359, "completed"),    # 7e passe : le brut (prix + frais payés) décide, le net non
+    (9000, 0, "anomalie"),           # net seul, à plus d'1 XOF du prix
+    (0, 10359, "completed"),         # 7e passe : brut seul, entre le prix et 1,5 x prix + 1000
     (0, 0, "indetermine"),           # absent
 ])
 def test_reel_montant_net_a_un_xof_pres_ou_brut_egal(sf, alertes, net, brut, issue):
@@ -1238,3 +1239,108 @@ def test_r4_geniuspay_deux_livraisons_qui_se_chevauchent_une_seule_application(s
     assert v.query(models.Payment).filter_by(reference="R-up").one().status == "completed"
     assert v.get(models.Subscription, t.id).plan == "business"
     assert alertes == []
+
+
+
+# --- Revue, 7e passe : second paiement réel, une OPTION payée par CARTE ---------------------
+
+def _lecture_carte(**k):
+    lu = {"statut": "completed", "montant": 2933, "montant_net": 2932.74, "montant_brut": 3404,
+          "montant_rembourse": 0, "devise": "XOF", "ref": reel.CARTE_REF, "session_id": "",
+          "tx_id": reel.CARTE_TX_ID, "environnement": "test", "source": "transaction"}
+    lu.update(k)
+    return lu
+
+
+def _option_carte(s, t):
+    p = _paiement(s, t, "addon", addons=["suggestions"], amount=billing.ADDONS["suggestions"]["price"])
+    assert p.amount == reel.CARTE_PRIX
+    p.wapy_ref = reel.CARTE_REF
+    s.commit()
+    return p
+
+
+def test_r7_vraie_transaction_carte_active_l_option_une_fois(sf, monkeypatch, alertes):
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec_x")
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+
+    class _R:
+        status_code = 200
+
+        def json(self):
+            return reel.copie(reel.CARTE)
+
+    monkeypatch.setattr(lomi.requests, "get", lambda url, **k: _R())
+    s = sf()
+    t = _etablissement(s, statut="active", plan="essentiel", fin=MAINTENANT + timedelta(days=9))
+    p = _option_carte(s, t)
+    lu = lomi.lire_paiement_verifie(tx_id=reel.CARTE_TX_ID)
+    assert (lu["ref"], lu["session_id"], lu["montant_brut"], lu["environnement"]) == (
+        reel.CARTE_REF, "", 3404, "test")
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "completed"
+    s.commit()
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "deja_traite"
+    assert s.get(models.Subscription, t.id).addons == ["suggestions"]
+    assert p.provider_tx_id == reel.CARTE_TX_ID
+    assert _envoyer(s, alertes) == []
+
+
+@pytest.mark.parametrize("brut, net, prix, issue", [
+    (3404, 2932.74, 3000, "completed"),     # carte réelle : net sous le prix (frais lomi)
+    (10359, 9900.02, 9900, "completed"),    # MTN réel
+    (3000, 2900, 3000, "completed"),        # brut égal au prix
+    (5500, 5000, 3000, "completed"),        # borne haute : 1,5 x 3000 + 1000
+    (2999, 2999, 3000, "anomalie"),         # payé moins que le prix
+    (9000, 8500, 3000, "anomalie"),         # bien au-delà de 1,5 x prix + 1000 = 5500
+    (5501, 5000, 3000, "anomalie"),
+    (0, 2900, 3000, "anomalie"),            # net seul, à plus d'1 XOF
+    (0, 3000.4, 3000, "completed"),         # net seul, à moins d'1 XOF
+    (0, 0, 3000, "indetermine"),            # rien de lisible
+])
+def test_r7_regle_du_montant_sur_le_brut(sf, alertes, brut, net, prix, issue):
+    s = sf()
+    t = _etablissement(s, statut="active", plan="essentiel", fin=MAINTENANT + timedelta(days=9))
+    p = _option_carte(s, t)
+    p.amount = prix
+    s.commit()
+    lu = _lecture_carte(montant_brut=brut, montant_net=net, montant=int(net + 0.5) if net else 0)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == issue
+    assert (s.get(models.Subscription, t.id).addons == ["suggestions"]) is (issue == "completed")
+    textes = _envoyer(s, alertes)
+    assert len(textes) == (0 if issue == "completed" else 1)
+    if issue == "anomalie":
+        assert "montant lu" in textes[0]
+
+
+def test_r7_frais_superieurs_au_surcout_journalises_sans_alerte(sf, alertes, caplog):
+    import logging
+    s = sf()
+    t = _etablissement(s, statut="active", plan="essentiel", fin=MAINTENANT + timedelta(days=9))
+    p = _option_carte(s, t)
+    lg = logging.getLogger("wapy.saas")
+    lignes = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lignes.append((record.levelname, record.getMessage()))
+
+    h, niveau = _H(), lg.level
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    try:
+        assert paiement.traiter_lecture(s, p, _lecture_carte(), MAINTENANT) == "completed"
+    finally:
+        lg.removeHandler(h)
+        lg.setLevel(niveau)
+    frais = [m for niv, m in lignes if "frais lomi supérieurs au surcoût payé" in m]
+    assert len(frais) == 1 and "2932.74" in frais[0] and "3000" in frais[0]
+    assert [niv for niv, m in lignes if "frais lomi supérieurs" in m] == ["INFO"]
+    assert _envoyer(s, alertes) == []
+
+
+def test_r7_mtn_net_au_prix_pas_de_journal_de_frais(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(), MAINTENANT) == "completed"

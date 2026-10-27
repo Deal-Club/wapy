@@ -1106,6 +1106,7 @@ def test_webhook_session_completed_sans_transaction_n_active_pas(sf, client, mon
     tx = {"transaction_id": "tx_7", "status": "held", "net_amount": p.amount, "gross_amount": p.amount + 459,
           "currency_code": "XOF", "environment": "test", "metadata": {"checkoutSessionId": "cs_1"}}
     reponses["/transactions"]["data"] = [tx]
+    reponses["/transactions/tx_7"] = tx  # 7e passe : la transaction trouvée est relue par identifiant
     assert _poster(client, corps).status_code == 500
     _rien_n_a_bouge(sf, p, t)
     # Transaction `completed` conforme : activation, transaction notée.

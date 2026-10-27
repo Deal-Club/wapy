@@ -512,10 +512,28 @@ def test_verifie_echoue_ferme(monkeypatch):
 import lomi_reel as reel  # noqa: E402  (module voisin, non collecté)
 
 
+# Relectures par identifiant servies depuis les pages de la liste (7e passe : une
+# transaction trouvée dans la liste est relue par GET /transactions/{id}).
+RELECTURES = []
+
+
+def _par_id_dans(pages, tx_id):
+    """L'entrée `tx_id` des pages de liste connues (lomi la rend aussi par identifiant)."""
+    for page in pages:
+        if isinstance(page, dict) and isinstance(page.get("data"), list):
+            for entree in page["data"]:
+                if isinstance(entree, dict) and entree.get("transaction_id") == tx_id:
+                    return reel.copie(entree)
+    raise KeyError(f"/transactions/{tx_id}")
+
+
 def _routeur_reel(monkeypatch, reponses=None, pages=None):
     """Faux GET : `reponses` par chemin, `pages` de GET /transactions par curseur
-    (None = première page). Note les chemins, et ("liste", curseur) pour la liste."""
+    (None = première page). Note les chemins, et ("liste", curseur) pour la liste ;
+    une relecture par identifiant absente de `reponses` est servie depuis les pages
+    et notée à part (`RELECTURES`)."""
     appels = []
+    RELECTURES.clear()
 
     def get(url, params=None, **kw):
         chemin = url[len(SANDBOX):]
@@ -525,6 +543,10 @@ def _routeur_reel(monkeypatch, reponses=None, pages=None):
             assert params.get("limit") == 50
             appels.append(("liste", params.get("cursor")))
             r = (pages or {})[params.get("cursor")]
+        elif chemin.startswith("/transactions/") and chemin not in (reponses or {}):
+            tx_id = chemin.rsplit("/", 1)[1]
+            RELECTURES.append(tx_id)
+            r = _par_id_dans((pages or {}).values(), tx_id)
         else:
             appels.append(chemin)
             r = (reponses or {})[chemin]
@@ -725,7 +747,10 @@ def test_r2_meme_page_rendue_deux_fois_n_est_pas_un_double_paiement(monkeypatch)
 
 
 def test_r2_meme_transaction_vue_deux_fois_garde_l_etat_le_plus_avance(monkeypatch):
-    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+    # 7e passe : la liste ne sert qu'à trouver l'identifiant ; la relecture par identifiant
+    # (ici l'état courant, completed) décide.
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION,
+                                f"/transactions/{reel.TX_ID}": reel.TRANSACTION},
                   pages={None: reel.liste([reel.transaction(status="pending")], has_more=True, next_cursor="c1"),
                          "c1": reel.liste([reel.TRANSACTION])})
     r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
@@ -844,13 +869,16 @@ def test_r2_lecture_par_identifiant_seulement_un_paiement(monkeypatch, genre, st
 from datetime import datetime as _dt  # noqa: E402
 
 
-@pytest.mark.parametrize("premier, second, attendu", [
-    (0, 500, 500), (500, 0, 500), (100, 500, 500),
-    (0, "abc", None), ("abc", 0, None),          # illisible : le plus restrictif
+@pytest.mark.parametrize("premier, second, par_id, attendu", [
+    (0, 500, 500, 500), (500, 0, 0, 0), (100, 500, 100, 100),
+    (0, "abc", "abc", None), ("abc", 0, 0, 0),
 ])
-def test_r3_meme_transaction_deux_fois_au_meme_rang_garde_la_copie_la_plus_restrictive(
-        monkeypatch, premier, second, attendu):
-    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+def test_r3_meme_transaction_deux_fois_au_meme_rang_la_relecture_par_identifiant_decide(
+        monkeypatch, premier, second, par_id, attendu):
+    # 7e passe : deux copies d'une même transaction dans la liste ne font qu'un identifiant ;
+    # le remboursement retenu est celui de la relecture par identifiant (la seule qui le porte).
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION,
+                                f"/transactions/{reel.TX_ID}": reel.transaction(refunded_amount=par_id)},
                   pages={None: reel.liste([reel.transaction(refunded_amount=premier)], has_more=True, next_cursor="c1"),
                          "c1": reel.liste([reel.transaction(refunded_amount=second)])})
     r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
@@ -910,14 +938,20 @@ def test_r3_sans_date_de_ligne_la_pagination_continue(monkeypatch):
 # --- Confirmé par le support lomi (27/10/2026) -------------------------------------------
 
 def _routeur_filtres(monkeypatch, session, repondre):
-    """Faux GET : la session, puis `repondre(params)` pour GET /transactions. Note les params."""
+    """Faux GET : la session, puis `repondre(params)` pour GET /transactions. Note les params ;
+    la relecture par identifiant est servie depuis `repondre({})` et notée à part (`RELECTURES`)."""
     vus = []
+    RELECTURES.clear()
 
     def get(url, params=None, **kw):
         chemin = url[len(SANDBOX):]
         if chemin.startswith("/checkout-sessions/"):
             vus.append(("session", None))
             return Rep(reel.copie(session))
+        if chemin.startswith("/transactions/"):
+            tx_id = chemin.rsplit("/", 1)[1]
+            RELECTURES.append(tx_id)
+            return Rep(_par_id_dans([repondre({})], tx_id))
         assert chemin == "/transactions"
         vus.append(("liste", dict(params or {})))
         return Rep(repondre(dict(params or {})))
@@ -1108,3 +1142,113 @@ def test_r4_arret_de_pagination_avec_depuis_conscient_du_fuseau(monkeypatch):
     r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=_dt(2026, 10, 27, 9, 0, 0, tzinfo=_tz.utc))
     assert appels == [f"/checkout-sessions/{reel.SESSION_ID}", ("liste", None)]
     assert r["tronquee"] is False
+
+
+
+# --- Revue, 7e passe : paiement par carte (référence dans la transaction), relecture par identifiant ---
+
+SESSION_CARTE = dict(reel.copie(reel.SESSION), checkout_session_id="cs_carte", metadata={"wapy_ref": reel.CARTE_REF})
+
+
+def _routeur_carte(monkeypatch, entrees, par_id=None):
+    # Liste : entrées au format de la liste (environment NULL) ; par identifiant : la réponse complète.
+    vus = []
+    par_id = {reel.CARTE_TX_ID: reel.CARTE} if par_id is None else par_id
+
+    def get(url, params=None, **kw):
+        chemin = url[len(SANDBOX):]
+        if chemin.startswith("/checkout-sessions/"):
+            vus.append("session")
+            return Rep(reel.copie(SESSION_CARTE))
+        if chemin == "/transactions":
+            vus.append("liste")
+            return Rep(reel.liste(entrees))
+        tx_id = chemin.rsplit("/", 1)[1]
+        vus.append(("id", tx_id))
+        r = par_id[tx_id]
+        return r if isinstance(r, Rep) else Rep(reel.copie(r))
+
+    monkeypatch.setattr(requests, "get", get)
+    return vus
+
+
+def test_r7_carte_trouvee_par_wapy_ref_puis_relue_par_identifiant(monkeypatch):
+    vus = _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE)])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+    assert vus == ["session", "liste", ("id", reel.CARTE_TX_ID)]
+    # La décision vient de la relecture par identifiant : elle seule porte l'environnement.
+    assert (r["statut"], r["tx_id"], r["ref"], r["environnement"], r["par_liste"]) == (
+        "completed", reel.CARTE_TX_ID, reel.CARTE_REF, "test", True)
+    assert (r["montant_brut"], r["montant_net"]) == (3404, 2932.74)
+
+
+def test_r7_sans_wapy_ref_la_carte_n_est_pas_trouvee(monkeypatch):
+    vus = _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE)])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte")
+    assert r["statut"] == "inconnu" and r["tx_id"] == "" and ("id", reel.CARTE_TX_ID) not in vus
+
+
+@pytest.mark.parametrize("ref", ["autre_reference", ""])
+def test_r7_wapy_ref_d_une_autre_ligne_ne_correspond_jamais(monkeypatch, ref):
+    autre = reel.en_liste(dict(reel.copie(reel.CARTE), metadata={"wapy_ref": "ref_d_une_autre_ligne"}))
+    vus = _routeur_carte(monkeypatch, [autre])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=ref)
+    assert r["statut"] == "inconnu" and all(not isinstance(v, tuple) for v in vus)
+
+
+def test_r7_mtn_trouvee_par_session_puis_relue_par_identifiant(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION,
+                                f"/transactions/{reel.TX_ID}": reel.TRANSACTION},
+                  pages={None: reel.liste([reel.en_liste(reel.TRANSACTION)])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, wapy_ref="une_ref_sans_rapport")
+    assert (r["statut"], r["tx_id"], r["environnement"], r["par_liste"]) == ("completed", reel.TX_ID, "test", True)
+
+
+def test_r7_deux_completed_distinctes_par_l_une_ou_l_autre_cle_sont_ambigues(monkeypatch):
+    mtn = reel.en_liste(reel.transaction(session="cs_carte"))
+    vus = _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE), mtn])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+    assert (r["statut"], r["ambigu"]) == ("inconnu", True)
+    assert all(not isinstance(v, tuple) for v in vus)  # aucune relecture : rien n'est choisi
+
+
+def test_r7_meme_transaction_par_les_deux_cles_n_est_pas_ambigue(monkeypatch):
+    double = reel.en_liste(dict(reel.copie(reel.CARTE),
+                                metadata=dict(reel.CARTE["metadata"], checkoutSessionId="cs_carte")))
+    _routeur_carte(monkeypatch, [double, reel.en_liste(reel.CARTE)])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+    assert (r["statut"], r["ambigu"], r["tx_id"]) == ("completed", False, reel.CARTE_TX_ID)
+
+
+def test_r7_la_relecture_par_identifiant_fait_foi(monkeypatch):
+    # La liste dit « completed » ; la transaction relue est remboursée : c'est elle qui décide.
+    _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE)],
+                   par_id={reel.CARTE_TX_ID: dict(reel.copie(reel.CARTE), refunded_amount=500)})
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+    assert (r["statut"], r["montant_rembourse"]) == ("completed", 500)
+
+
+@pytest.mark.parametrize("panne, erreur", [(Rep({}, 503), lomi.LomiError), (None, lomi.LomiLimiteError)])
+def test_r7_relecture_par_identifiant_impossible_leve(monkeypatch, panne, erreur):
+    class Rep429(Rep):
+        headers = {"Retry-After": "30"}
+
+    reponse = panne if panne is not None else Rep429({}, 429)
+    _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE)], par_id={reel.CARTE_TX_ID: reponse})
+    with pytest.raises(erreur):
+        lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+
+
+def test_r7_relecture_rend_une_autre_transaction_leve(monkeypatch):
+    _routeur_carte(monkeypatch, [reel.en_liste(reel.CARTE)],
+                   par_id={reel.CARTE_TX_ID: dict(reel.copie(reel.CARTE), transaction_id="tx_autre")})
+    with pytest.raises(lomi.LomiError):
+        lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+
+
+@pytest.mark.parametrize("ident", ["../x", "a b", "t" * 121])
+def test_r7_identifiant_de_liste_hors_format_jamais_dans_une_url(monkeypatch, ident):
+    vus = _routeur_carte(monkeypatch, [reel.en_liste(dict(reel.copie(reel.CARTE), transaction_id=ident))])
+    r = lomi.lire_paiement_verifie(session_id="cs_carte", wapy_ref=reel.CARTE_REF)
+    assert r["statut"] == "inconnu" and r["completed_sans_id"] is True
+    assert vus == ["session", "liste"]
