@@ -51,7 +51,7 @@ def alertes(monkeypatch):
     monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
     for memoire in ("_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
                     "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_AVERTIS", "_NON_CONCLUS",
-                    "_CLES_ABSENTES", "_JOURNAUX_LIMITES"):
+                    "_CLES_ABSENTES", "_JOURNAUX_LIMITES", "_SIGNALEMENTS_LIGNE"):
         monkeypatch.setattr(paiement, memoire, {}, raising=False)
     for memoire in ("_ENV_SIGNALES", "_SUCCES_SIGNALES"):
         monkeypatch.setattr(paiement, memoire, set(), raising=False)
@@ -1218,9 +1218,9 @@ class _RepReelle:
         return reel.copie(self._d)
 
 
-def _lomi_reel(monkeypatch, pages):
-    """Faux GET avec les vraies réponses : la session, puis les pages de la liste
-    (par curseur) ; note (chemin, curseur)."""
+def _lomi_reel(monkeypatch, pages, session=None):
+    """Faux GET avec les vraies réponses : la session (`session`, sinon la réelle), puis
+    les pages de la liste (par curseur) ; note (chemin, curseur)."""
     vus = []
 
     def get(url, params=None, **kw):
@@ -1228,7 +1228,7 @@ def _lomi_reel(monkeypatch, pages):
         curseur = (params or {}).get("cursor")
         vus.append((chemin, curseur))
         if chemin == f"/checkout-sessions/{reel.SESSION_ID}":
-            return _RepReelle(reel.SESSION)
+            return _RepReelle(reel.SESSION if session is None else session)
         if chemin == "/transactions":
             return _RepReelle(pages[curseur])
         raise AssertionError(f"chemin inattendu {chemin}")
@@ -1295,3 +1295,121 @@ def test_reel_rattrapage_sans_transaction_sure_n_active_jamais(sf, monkeypatch, 
     assert any(GARDE in a for a in alertes)
     if cas == "deux_completed":
         assert any("plusieurs transactions" in a for a in alertes)
+
+
+# --- Revue, 2e passe : recherche tronquée, session payée sans transaction, nouvel essai ---
+
+TRONQUEE = {None: reel.liste([], has_more=True, next_cursor="c1"), "c1": reel.liste([], has_more=True, next_cursor="c2"),
+            "c2": reel.liste([], has_more=True, next_cursor="c3")}
+RECHERCHE = "recherche incomplète"
+INTROUVABLE = "transaction introuvable"
+
+
+def _ligne_reelle(s, t, age):
+    p = _paiement(s, t, plan="essentiel", session_id=reel.SESSION_ID, age=age)
+    p.wapy_ref = reel.REF
+    s.commit()
+    return p
+
+
+def _session(statut):
+    return dict(reel.copie(reel.SESSION), status=statut)
+
+
+def test_r2_recherche_tronquee_garde_la_ligne_et_alerte_une_fois_par_jour(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(minutes=10))
+    _lomi_reel(monkeypatch, TRONQUEE, session=_session("open"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == VIDE
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=3)) == VIDE
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert len([a for a in alertes if RECHERCHE in a]) == 1
+    # Le lendemain (plus de 24 h) : toujours en attente, jamais expirée ; une alerte de plus, une seule.
+    plus_tard = MAINTENANT + timedelta(days=1)
+    assert paiement.rattraper(sf, now=plus_tard) == dict(VIDE, gardes=1)
+    assert paiement.rattraper(sf, now=plus_tard + timedelta(hours=1, minutes=1)) == dict(VIDE, gardes=1)
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert len([a for a in alertes if RECHERCHE in a]) == 2
+    assert len(alertes) == 2
+
+
+@pytest.mark.parametrize("statut_session, age", [("expired", timedelta(hours=3)), ("pending", timedelta(hours=30)),
+                                                 ("expired", timedelta(hours=30))])
+def test_r2_recherche_tronquee_ne_ferme_ni_n_expire_jamais(sf, monkeypatch, alertes, statut_session, age):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=age)
+    _lomi_reel(monkeypatch, TRONQUEE, session=_session(statut_session))
+    bilan = paiement.rattraper(sf, now=MAINTENANT)
+    assert bilan["fermes"] == 0 and bilan["actives"] == 0
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert any(RECHERCHE in a for a in alertes)
+
+
+@pytest.mark.parametrize("statut_tx", ["failed", "pending"])
+def test_r2_recherche_tronquee_avec_une_transaction_non_concluante_garde_la_ligne(sf, monkeypatch, alertes, statut_tx):
+    # Une transaction failed ou pending trouvée dans une recherche tronquée ne ferme ni n'expire jamais.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=30))
+    pages = dict(TRONQUEE)
+    pages[None] = reel.liste([reel.transaction(status=statut_tx)], has_more=True, next_cursor="c1")
+    _lomi_reel(monkeypatch, pages, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, gardes=1)
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+
+
+@pytest.mark.parametrize("pages", [{None: reel.liste([])}, TRONQUEE], ids=["complete", "tronquee"])
+def test_r2_session_payee_sans_transaction_alerte_apres_30_min_une_fois_par_jour(sf, monkeypatch, alertes, pages):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(minutes=10))
+    _lomi_reel(monkeypatch, pages)  # session réelle : « completed »
+    assert paiement.rattraper(sf, now=MAINTENANT)["actives"] == 0
+    assert not [a for a in alertes if INTROUVABLE in a]  # moins de 30 min : le webhook peut encore arriver
+    for minutes in (21, 25, 40):
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes))["actives"] == 0
+    introuvables = [a for a in alertes if INTROUVABLE in a]
+    assert len(introuvables) == 1 and "session payée" in introuvables[0] and "Chez Awa" in introuvables[0]
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")  # jamais activée sur cette base
+    # Le lendemain : une alerte de plus.
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1))
+    assert len([a for a in alertes if INTROUVABLE in a]) == 2
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+
+
+def test_r2_echec_puis_nouvel_essai_dans_la_meme_session_active(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(minutes=10))
+    pages = {None: reel.liste([reel.transaction(transaction_id="tx_essai_1", status="failed")])}
+    session = _session("open")
+    _lomi_reel(monkeypatch, pages, session=session)
+    # Session encore ouverte : le client peut réessayer, la ligne n'est pas fermée.
+    assert paiement.rattraper(sf, now=MAINTENANT) == VIDE
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    # Nouvel essai réussi dans la même session.
+    pages[None] = reel.liste([reel.transaction(transaction_id="tx_essai_1", status="failed"), reel.TRANSACTION])
+    session["status"] = "completed"
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=3)) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:3] == ("completed", reel.TX_ID, "active")
+
+
+@pytest.mark.parametrize("statut_session", ["expired", "failed", "cancelled"])
+def test_r2_echec_avec_session_terminee_ferme_la_ligne(sf, monkeypatch, alertes, statut_session):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(minutes=30))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="failed")])}, session=_session(statut_session))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "failed"
+
+
+def test_r2_echec_session_ouverte_apres_24h_ferme_la_ligne(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=25))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="failed")])}, session=_session("open"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "failed"

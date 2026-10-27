@@ -704,3 +704,130 @@ def test_reel_session_ignore_tout_identifiant_de_transaction_qu_elle_porterait(m
                            pages={None: reel.liste([])})
     assert lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)["statut"] == "inconnu"
     assert appels == [f"/checkout-sessions/{reel.SESSION_ID}", ("liste", None)]
+
+
+# --- Revue, 2e passe : liste dédoublonnée, recherche tronquée, remboursements, robustesse ---
+
+def test_r2_meme_page_rendue_deux_fois_n_est_pas_un_double_paiement(monkeypatch):
+    # Curseur ignoré ou tournant : la même page revient ; une seule transaction completed.
+    page = reel.liste([reel.TRANSACTION, reel.transaction(transaction_id="tx_autre", session="cs_x")],
+                      has_more=True, next_cursor="c1")
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: page, "c1": dict(page, next_cursor="c2"), "c2": dict(page, has_more=False)})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"], r["ambigu"]) == ("completed", reel.TX_ID, False)
+
+
+def test_r2_meme_transaction_vue_deux_fois_garde_l_etat_le_plus_avance(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([reel.transaction(status="pending")], has_more=True, next_cursor="c1"),
+                         "c1": reel.liste([reel.TRANSACTION])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"], r["ambigu"]) == ("completed", reel.TX_ID, False)
+
+
+def test_r2_deux_transactions_completed_distinctes_restent_ambigues(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([reel.TRANSACTION, reel.TRANSACTION,
+                                           reel.transaction(transaction_id="tx_double")])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["ambigu"], r["tx_id"]) == ("inconnu", True, "")
+
+
+def test_r2_entree_sans_identifiant_de_transaction_ignoree(monkeypatch):
+    sans_id = reel.transaction()
+    del sans_id["transaction_id"]
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([sans_id])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["source"]) == ("inconnu", "session")
+
+
+@pytest.mark.parametrize("pages", [
+    # 3 pages lues, `has_more` encore vrai.
+    {None: reel.liste([], has_more=True, next_cursor="c1"), "c1": reel.liste([], has_more=True, next_cursor="c2"),
+     "c2": reel.liste([], has_more=True, next_cursor="c3")},
+    # Curseur répété.
+    {None: reel.liste([], has_more=True, next_cursor="c1"), "c1": reel.liste([], has_more=True, next_cursor="c1")},
+    # Page suivante annoncée sans curseur utilisable.
+    {None: reel.liste([], has_more=True, next_cursor=None)},
+])
+def test_r2_recherche_tronquee_n_est_jamais_rien_trouve(monkeypatch, pages):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION}, pages=pages)
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["source"], r["tronquee"]) == ("inconnu", "liste_tronquee", True)
+    assert r["statut_session"] == "completed" and r["tx_id"] == ""
+
+
+def test_r2_recherche_complete_rien_trouve_n_est_pas_tronquee(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([], has_more=False)})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["source"], r["tronquee"]) == ("session", False)
+
+
+def test_r2_recherche_tronquee_qui_trouve_une_transaction_la_rend_marquee(monkeypatch):
+    pages = {None: reel.liste([reel.transaction(status="failed")], has_more=True, next_cursor="c1"),
+             "c1": reel.liste([], has_more=True, next_cursor="c2"), "c2": reel.liste([], has_more=True, next_cursor="c3")}
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION}, pages=pages)
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"], r["tronquee"], r["par_liste"]) == ("failed", reel.TX_ID, True, True)
+
+
+def test_r2_lecture_par_identifiant_n_est_pas_par_liste(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": reel.TRANSACTION})
+    r = lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert (r["par_liste"], r["tronquee"]) == (False, False)
+
+
+@pytest.mark.parametrize("brut, attendu", [
+    (0, 0), ("0", 0), (None, 0), ("", 0), (500, 500), ("500", 500), (458.98, 458.98), ("458.98", 458.98),
+    ("abc", None), (True, None), (-5, None), ([], None), (float("nan"), None), (10 ** 400, None),
+])
+def test_r2_montant_rembourse_normalise(monkeypatch, brut, attendu):
+    tx = reel.transaction(refunded_amount=brut)
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": tx})
+    assert lomi.lire_paiement_verifie(tx_id=reel.TX_ID)["montant_rembourse"] == attendu
+
+
+def test_r2_montant_rembourse_absent_vaut_zero(monkeypatch):
+    tx = reel.transaction()
+    del tx["refunded_amount"]
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": tx})
+    assert lomi.lire_paiement_verifie(tx_id=reel.TX_ID)["montant_rembourse"] == 0
+
+
+@pytest.mark.parametrize("champ", ["net_amount", "gross_amount"])
+def test_r2_entier_geant_ne_leve_pas(monkeypatch, champ):
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": reel.transaction(**{champ: 10 ** 400})})
+    r = lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert (r["montant"] if champ == "net_amount" else r["montant_brut"]) == 0
+
+
+def test_r2_une_entree_etrange_ne_casse_pas_la_liste(monkeypatch):
+    etranges = ["x", None, 5, [], {"transaction_id": "tx_g", "net_amount": 10 ** 400, "refunded_amount": 10 ** 400,
+                                    "metadata": {"checkoutSessionId": reel.SESSION_ID}, "status": {"a": 1}}]
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: {"object": "list", "data": etranges + [reel.copie(reel.TRANSACTION)], "has_more": False}})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"]) == ("completed", reel.TX_ID)
+
+
+def test_r2_transaction_relue_differente_de_celle_demandee_refusee(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": reel.transaction(transaction_id="tx_autre")})
+    with pytest.raises(lomi.LomiError) as e:
+        lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert "tx_autre" not in str(e.value)
+
+
+@pytest.mark.parametrize("genre, statut", [("payment", "completed"), ("PAYMENT", "completed"), (None, "completed"),
+                                           ("refund", "inconnu"), ("payout", "inconnu"), (5, "inconnu")])
+def test_r2_lecture_par_identifiant_seulement_un_paiement(monkeypatch, genre, statut):
+    tx = reel.transaction(transaction_type=genre)
+    if genre is None:
+        del tx["transaction_type"]
+    _routeur_reel(monkeypatch, {f"/transactions/{reel.TX_ID}": tx})
+    r = lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert r["statut"] == statut
+    if statut == "inconnu":  # jamais une transaction à noter ni une session pour rapprocher
+        assert (r["tx_id"], r["session_id"], r["montant"]) == ("", "", 0)

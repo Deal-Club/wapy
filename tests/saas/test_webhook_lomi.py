@@ -362,9 +362,9 @@ def test_webhook_reference_inconnue_200_sans_activation_et_alerte(sf, client, lo
     assert _envoyer(client, _enveloppe(event_id="evt_c", ref="autre_ref", tx_id="", session_id="cs_1")).status_code == 200
     assert len(alertes) == 3 and lomi_lu.appels == []
 
-    # Un échec non rapproché est signalé de même, rien n'est écrit.
+    # Un échec non rapproché n'est que journalisé (revue, 2e passe : bruit), rien n'est écrit.
     assert _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id="evt_f", ref="inconnue")).status_code == 200
-    assert len(alertes) == 4
+    assert len(alertes) == 3
     _rien_n_a_bouge(sf, p, t)
 
 
@@ -1311,6 +1311,11 @@ def test_webhook_reel_transaction_d_une_session_inconnue_200_non_rapproche(sf, c
     # Identifiant manquant : « absent », jamais un « ? » trompeur.
     assert "Réf. : absent · session : absent" in alertes[0] and "?" not in alertes[0]
     assert reel.TX_ID in alertes[0]
+    # M4 (revue, 2e passe) : la session lue sur la transaction est donnée quand elle est connue.
+    if cas == "session_inconnue":
+        assert "cs_d_un_autre_compte" in alertes[0]
+    elif cas == "ligne_geniuspay":
+        assert "cs_gp" in alertes[0]
 
 
 def test_webhook_reel_reference_contradictoire_jamais_rapprochee(sf, client, lomi_get, alertes):
@@ -1336,15 +1341,17 @@ def test_webhook_reel_transaction_devinee_jamais_relue_pour_retrouver_la_ligne(s
     assert len(alertes) == 1 and "non rapproché" in alertes[0]
 
 
-def test_webhook_reel_echec_signale_inchange(sf, client, lomi_get, alertes):
-    # PAYMENT_FAILED : comportement inchangé (aucune relecture, non rapproché, 200).
+def test_webhook_reel_echec_signale_inchange(sf, client, lomi_get, alertes, journal):
+    # PAYMENT_FAILED : aucune relecture, 200 ; non rapproché, il n'est que journalisé
+    # (revue, 2e passe : une alerte par tentative échouée n'était que du bruit).
     s = sf()
     t = _etablissement(s)
     p = _ligne_reelle(s, t)
     assert _envoyer(client, _enveloppe_reelle(event="PAYMENT_FAILED")).status_code == 200
     assert lomi_get["vus"] == []
     _rien_n_a_bouge(sf, p, t)
-    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+    assert alertes == []
+    assert any(ligne.startswith("INFO") and "non rapproché" in ligne for ligne in journal)
 
 
 @pytest.mark.parametrize("modif, issue", [({"environment": "live"}, "anomalie"),
@@ -1372,6 +1379,68 @@ def test_webhook_reel_ligne_retrouvee_d_un_autre_environnement_ignoree(sf, clien
     assert _envoyer(client, _enveloppe_reelle()).status_code == 200
     _rien_n_a_bouge(sf, p, t)
     assert len(alertes) == 1 and "environnement" in alertes[0]
+
+
+@pytest.mark.parametrize("chemin", ["ligne_connue", "ligne_retrouvee_par_la_transaction"])
+def test_r2_webhook_erreur_inattendue_de_la_relecture_500_et_alerte(sf, client, lomi_lu, alertes, journal, chemin):
+    # M2 : toute exception de la relecture est traitée comme une LomiError (500, alerte,
+    # événement non noté), jamais une 500 muette.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_lu.reponse = OverflowError("int too large to convert to float")
+    env = _enveloppe(ref=p.wapy_ref) if chemin == "ligne_connue" else _enveloppe_reelle()
+    corps = _corps(env)
+    r = _poster(client, corps)
+    assert r.status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non conclu" in alertes[0]
+    assert any(ligne.startswith("ERROR") and "OverflowError" in ligne for ligne in journal)
+    # lomi rejoue ; la relecture répond : activation.
+    lomi_lu.reponse = {"statut": "completed", "montant": 9900, "montant_net": 9900.02, "montant_brut": 10359,
+                       "devise": "XOF", "ref": "", "session_id": reel.SESSION_ID, "tx_id": reel.TX_ID,
+                       "environnement": "test", "source": "transaction"}
+    assert _poster(client, corps).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"
+
+
+def test_r2_webhook_entier_geant_dans_la_transaction_ne_casse_rien(sf, client, lomi_get, alertes):
+    # Vrai client : un montant hors bornes vaut « absent » (relecture incomplète), jamais une exception.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = reel.transaction(net_amount=10 ** 400,
+                                                                           gross_amount=10 ** 400)
+    assert _envoyer(client, _enveloppe_reelle()).status_code == 500  # indetermine : lomi rejouera
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "relecture incomplète" in alertes[0]
+
+
+def test_r2_webhook_transaction_relue_differente_jamais_notee(sf, client, lomi_get, alertes):
+    # M3 : lomi rend une autre transaction que celle demandée : 500, alerte, rien de noté.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = reel.transaction(transaction_id="tx_autre")
+    assert _envoyer(client, _enveloppe_reelle()).status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    v = sf()
+    assert v.get(models.Payment, p.id).provider_tx_id is None
+    assert len(alertes) == 1 and "non conclu" in alertes[0]
+
+
+def test_r2_webhook_succes_non_rapproche_garde_son_alerte(sf, client, lomi_lu, alertes):
+    r = _envoyer(client, _enveloppe(ref="ref_inconnue"))
+    assert r.status_code == 200 and len(alertes) == 1 and "non rapproché" in alertes[0]
+
+
+def test_r2_webhook_echec_non_rapproche_journalise_sans_alerte(sf, client, lomi_lu, alertes, journal):
+    for i in range(3):
+        r = _envoyer(client, _enveloppe(event="PAYMENT_FAILED", event_id=f"evt_f{i}", ref="inconnue", tx_id=f"tx_{i}"))
+        assert r.status_code == 200 and r.json() == {"received": True}
+    assert alertes == [] and lomi_lu.appels == []
+    assert len([ligne for ligne in journal if ligne.startswith("INFO") and "non rapproché" in ligne]) == 3
+    assert sf().query(models.WebhookEvent).count() == 0
 
 
 def test_webhook_alerte_non_rapproche_dit_absent(sf, client, lomi_lu, alertes):

@@ -61,6 +61,9 @@ _ERREURS_SIGNALEES: dict = {}
 _ERREURS_JOURNALISEES: dict = {}
 # WARNING d'une ligne gardée en attente : (paiement, motif) -> jour.
 _AVERTIS: dict = {}
+# Alertes du rattrapage par ligne et par motif (session payée sans transaction,
+# recherche incomplète) : (paiement, motif) -> jour de la dernière.
+_SIGNALEMENTS_LIGNE: dict = {}
 # Lignes lomi d'un autre environnement (ou sans environnement) déjà signalées :
 # une alerte par ligne et par processus, partagée par le webhook et le rattrapage.
 _ENV_SIGNALES: set = set()
@@ -345,13 +348,15 @@ def _avertir(payment, motif: str, now, message: str, *args) -> None:
         logger.warning(message, *args)
 
 
-def _indetermine(s, payment, absents: list, now=None, constat: str = "") -> str:
+def _indetermine(s, payment, absents: list, now=None, constat: str = "", motif: str = "") -> str:
     """Relecture incomplète : rien n'est changé, l'opérateur est prévenu une fois.
-    `constat` remplace « lomi n'indique pas : ... » dans l'alerte."""
+    `constat` remplace « lomi n'indique pas : ... » dans l'alerte ; `motif` donne à
+    ce constat sa propre alerte (une autre relecture incomplète ne la masque pas)."""
     _avertir(payment, "incomplete", now, "Paiement %s : relecture lomi incomplète (%s), rien d'appliqué",
              payment.id, ", ".join(absents))
-    if payment.id not in _INDETERMINES:
-        _INDETERMINES.add(payment.id)
+    cle = (payment.id, motif) if motif else payment.id
+    if cle not in _INDETERMINES:
+        _INDETERMINES.add(cle)
         constat = constat or "lomi n'indique pas : " + ", ".join(absents)
         _signaler(s, payment, payment.kind, "relecture incomplète",
                   f"{constat}. Rien n'a été appliqué ; "
@@ -370,6 +375,22 @@ def _montant_lu(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (0, float("inf"), float("-inf")):
         return None
     return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+_SESSIONS_FINIES = ("failed", "expired")  # session terminée : échouée, annulée (« failed ») ou expirée
+
+
+def _echec_definitif(payment, lecture: dict, now) -> bool:
+    """Échec lu sur une transaction trouvée par la session : il ne ferme la ligne que
+    si la session est terminée, ou la ligne a plus de 24 h (aucune transaction
+    completed trouvée : sinon elle aurait été choisie), et jamais si la recherche a
+    été tronquée (une transaction completed peut être au-delà)."""
+    if lecture.get("tronquee") is True:
+        return False
+    if lecture.get("statut_session") in _SESSIONS_FINIES:
+        return True
+    cree = payment.created_at
+    return cree is not None and (now or datetime.utcnow()) - cree >= RATTRAPAGE_EXPIRATION
 
 
 def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
@@ -412,6 +433,12 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     lecture = lecture if isinstance(lecture, dict) else {}
     statut = lecture.get("statut")
     if statut in ("failed", "expired"):
+        if lecture.get("par_liste") is True and not _echec_definitif(payment, lecture, now):
+            # Transaction trouvée par la session encore ouverte : le client peut réessayer
+            # dans la même session ; une recherche tronquée ne ferme jamais rien.
+            _avertir(payment, "essai_echoue", now, "Paiement %s : essai %s lu, session lomi %r : "
+                     "ligne laissée en attente", payment.id, statut, lecture.get("statut_session"))
+            return "attente"
         payment.status = statut
         return statut
     if statut == "refunded":
@@ -449,11 +476,16 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     # Environnement de la TRANSACTION (absent : seule la règle de la ligne vaut).
     env_tx = lecture.get("environnement")
     env_tx = env_tx.strip().lower() if isinstance(env_tx, str) else ""
+    # Montant déjà remboursé (`refunded_amount`) : absent = 0 ; illisible = rien de conclu.
+    rembourse = lecture.get("montant_rembourse", 0)
+    rembourse_lu = (not isinstance(rembourse, bool) and isinstance(rembourse, (int, float))
+                    and rembourse == rembourse and 0 <= rembourse < float("inf"))
     absents = [nom for nom, present in (
         ("référence ou session", ref_lue or sess_lue),
         ("montant", bool(montants)),
         ("devise", isinstance(devise, str) and devise != ""),
         (f"environnement reconnu (lu « {telegram._echapper(env_tx[:20])} »)", not env_tx or env_tx in _ENV_CONNUS),
+        ("montant remboursé lisible", rembourse_lu),
     ) if not present]
     if absents:
         return _indetermine(s, payment, absents, now)
@@ -479,6 +511,12 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     if ecarts:
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Paiement lu chez lomi non conforme : " + ", ".join(ecarts))
+    if rembourse > 0:
+        # Transaction `completed` déjà remboursée (en partie ou en totalité) : jamais
+        # d'activation automatique, l'opérateur décide (échec fermé, ligne relue).
+        return _indetermine(s, payment, ["remboursement partiel"], now, motif="rembourse",
+                            constat=f"transaction remboursée en partie ({_lisible(rembourse)} XOF déjà "
+                                    "remboursés chez lomi) : décision manuelle")
 
     # Contrôles passés : la transaction relue prime ; à défaut celle du webhook
     # signé, sans jamais remplacer une transaction déjà connue.
@@ -568,6 +606,7 @@ RATTRAPAGE_AGE_MIN = timedelta(minutes=5)     # laisse d'abord au webhook le tem
 RATTRAPAGE_EXPIRATION = timedelta(hours=24)   # au-delà, une ligne sans issue peut expirer
 RATTRAPAGE_BUDGET = 30.0                      # secondes : au-delà, plus de nouvelle ligne
 RATTRAPAGE_SESSION_EXPIREE = timedelta(hours=2)  # session expirée sans transaction : close au-delà
+RATTRAPAGE_SESSION_PAYEE = timedelta(minutes=30)  # session payée sans transaction : alerte au-delà
 RATTRAPAGE_ERREURS_MAX = 3                    # erreurs de suite avant l'alerte (après 24 h)
 _FERMEES = ("failed", "expired", "refunded", "anomalie", "deja_inclus")
 
@@ -686,6 +725,8 @@ def _oublier(vivants: set) -> None:
                     _ERREURS_JOURNALISEES, _GARDES_SIGNALES):
         for ident in [i for i in memoire if i not in vivants]:
             del memoire[ident]
+    for cle in [c for c in _SIGNALEMENTS_LIGNE if c[0] not in vivants]:
+        del _SIGNALEMENTS_LIGNE[cle]
 
 
 def _choisir(candidats: list, now, limite: int) -> list:
@@ -756,6 +797,18 @@ def _garder(s, payment, cause: str, now) -> str:
     return "gardes"
 
 
+def _signaler_ligne(s, payment, motif: str, now, issue: str, raison: str) -> bool:
+    """Alerte durable (fait observé chez lomi) au plus une fois par ligne, par motif et
+    par jour. Vrai si la ligne relève de ce motif (alerte en file maintenant ou déjà
+    partie aujourd'hui). Le jour n'est noté qu'une fois l'alerte en file."""
+    cle, jour = (payment.id, motif), now.date()
+    if _SIGNALEMENTS_LIGNE.get(cle) != jour:
+        _signaler(s, payment, payment.kind, issue, raison, durable=True)
+        _SIGNALEMENTS_LIGNE[cle] = jour
+        logger.warning("Paiement %s : %s, opérateur prévenu", payment.id, issue)
+    return True
+
+
 def _rattraper_ligne(s, ident, now, lire) -> "str | None":
     """Relit une ligne et en tire l'issue : clé du bilan, « expire », ou None."""
     payment = s.get(models.Payment, ident)
@@ -787,15 +840,41 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
             if issue in ("failed", "expired"):
                 _si_succes_annonce(s, payment, issue)
             return "fermes"
-        if (issue == "attente" and lecture.get("source") == "session" and not tx
+        tronquee = lecture.get("tronquee") is True
+        if (issue == "attente" and lecture.get("source") == "session" and not tx and not tronquee
                 and lecture.get("statut_session") == "expired" and payment.created_at is not None
                 and now - payment.created_at > RATTRAPAGE_SESSION_EXPIREE):
-            # Session expirée sans aucune transaction connue : rien n'a pu être payé.
+            # Session expirée, liste lue jusqu'au bout sans aucune transaction : rien n'a pu être payé.
             return _expirer(s, payment, now)
-        if not vieille or issue not in ("attente", "indetermine"):
-            return None  # en attente, ligne tenue ailleurs ou déjà traitée : rien de plus
+        if issue not in ("attente", "indetermine"):
+            return None  # ligne tenue ailleurs ou déjà traitée : rien de plus
+        # Aucune transaction trouvée pour la session (recherche complète ou tronquée).
+        introuvable = not tx and lecture.get("source") in ("session", "liste_tronquee")
+        age = now - payment.created_at if payment.created_at is not None else timedelta(0)
+        signalee = False
+        if introuvable and lecture.get("statut_session") == "completed" and age >= RATTRAPAGE_SESSION_PAYEE:
+            # lomi dit la session payée, aucune transaction en vue : jamais d'activation sur
+            # cette base, l'opérateur est prévenu (une fois par ligne et par jour).
+            signalee = _signaler_ligne(
+                s, payment, "session_payee", now, "session payée, transaction introuvable",
+                "lomi montre la session « completed » mais aucune transaction de paiement n'a été "
+                "trouvée" + (" (recherche incomplète : liste lue en partie)" if tronquee else "")
+                + ". Rien n'a été activé : vérifier dans le tableau de bord lomi, puis activer ou "
+                "rembourser à la main." + (" Ligne en attente depuis plus de 24 h." if vieille else ""))
+        elif tronquee:
+            # Liste lue en partie : « rien trouvé » n'est pas « rien chez lomi ». Ni fermée ni expirée.
+            signalee = _signaler_ligne(
+                s, payment, "recherche_incomplete", now, "recherche incomplète",
+                f"liste des transactions lomi lue en partie ({lomi.LISTE_PAGES_MAX} pages) sans "
+                "transaction concluante pour cette session. Rien n'a été fermé ni activé : la ligne "
+                "reste en attente et sera relue ; vérifier dans le tableau de bord lomi."
+                + (" Ligne en attente depuis plus de 24 h." if vieille else ""))
+        if not vieille:
+            return None  # en attente : rien de plus
+        if signalee:
+            return "gardes"  # déjà signalée par l'alerte ci-dessus : pas de seconde alerte du jour
         statut = lecture.get("statut")
-        if issue == "attente" and statut == "pending":
+        if issue == "attente" and statut == "pending" and not tronquee:
             return _expirer(s, payment, now)  # rien de payé en vue chez lomi après 24 h
         if issue == "indetermine":
             cause = "incomplète"

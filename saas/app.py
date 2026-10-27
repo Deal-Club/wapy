@@ -1475,10 +1475,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         return (f"Événement : {_e(ids['event'])} ({_e(ids['event_id'])})\n"
                 f"Session : {_e(ids['session_id'])} · transaction : {_e(ids['tx_id'])}")
 
-    def _alerte_lomi(titre: str, ids: dict) -> None:
+    def _alerte_lomi(titre: str, ids: dict, entete: str = "") -> None:
         """Alerte immédiate : rien n'est validé dans ces cas-là, rien à attendre."""
         from saas import paiement
-        paiement.alerter(_texte_lomi(f"Paiement lomi {titre}", ids))
+        paiement.alerter(_texte_lomi(f"Paiement lomi {titre}", ids, entete=entete))
+
+    def _cause_lomi(e: Exception) -> str:
+        """Cause d'un échec de relecture pour les journaux : le message d'une LomiError
+        (sans clé par construction), sinon le seul type de l'exception."""
+        from saas import lomi
+        return str(e) if isinstance(e, lomi.LomiError) else type(e).__name__
 
     def _webhook_lomi(s, raw: bytes, signature: str, horodatage: str) -> dict:
         import json as _json
@@ -1542,6 +1548,7 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
         # Transaction CERTAINE du corps signé (identifiant sûr, de genre transaction).
         tx_certain = ids["tx_id"] if ids["tx_certain"] and lomi.identifiant_sur(ids["tx_id"]) else ""
         lecture_tx = None  # relecture déjà faite pour retrouver la ligne : elle sert aussi à décider
+        sess_lue = ""      # session lue sur cette transaction (pour l'alerte « non rapproché »)
         if pay is None and evenement == "PAYMENT_SUCCEEDED" and tx_certain and not ids["ref"]:
             # Confirmé sur le sandbox (27/10/2026) : le corps ne donne que la transaction,
             # dont la ligne ne connaît pas encore l'identifiant. La transaction relue
@@ -1549,15 +1556,16 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             # (Une référence présente qui ne rapproche rien contredirait toute ligne trouvée.)
             try:
                 lu = lomi.lire_paiement_verifie(tx_id=tx_certain)
-            except lomi.LomiError as e:
-                # Événement non enregistré : lomi rejouera. Le client a peut-être payé (I1).
+            except Exception as e:
+                # Toute erreur (LomiError ou inattendue) : événement non enregistré, lomi
+                # rejouera. Le client a peut-être payé : alerte immédiate (I1).
                 logger.error("Webhook lomi : relecture de la transaction pour retrouver la ligne "
-                             "impossible (%s)", e)
+                             "impossible (%s)", _cause_lomi(e))
                 paiement.signaler_transaction_non_relue(tx_certain, _ids_lomi(ids))
                 raise HTTPException(status_code=500, detail="Relecture du paiement impossible")
             lu = lu if isinstance(lu, dict) else {}
-            sess_lue = lu.get("session_id")
-            if isinstance(sess_lue, str) and sess_lue:
+            sess_lue = lu.get("session_id") if isinstance(lu.get("session_id"), str) else ""
+            if sess_lue:
                 pay = (s.query(models.Payment)
                        .filter(models.Payment.provider == "lomi",
                                models.Payment.provider_session_id == sess_lue).first())
@@ -1572,9 +1580,15 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 f"lomi : {_e(evenement)}", ids,
                 entete=f"Paiement n°{ident}\n" if ident else "Paiement non rapproché\n",
                 fin="À traiter à la main : aucun changement automatique."))
+        elif pay is None and evenement == "PAYMENT_FAILED":
+            # Échec d'une tentative qui ne rapproche aucune ligne : rien à faire, rien à
+            # payer ; journal seulement (une alerte par tentative échouée n'était que du bruit).
+            logger.info("Webhook lomi : PAYMENT_FAILED non rapproché (événement %s), ignoré", cle or "absent")
+            return {"received": True}
         elif pay is None:
-            logger.warning("Webhook lomi : %s non rapproché (événement %s)", evenement, cle or "?")
-            _alerte_lomi("non rapproché", ids)
+            logger.warning("Webhook lomi : %s non rapproché (événement %s)", evenement, cle or "absent")
+            _alerte_lomi("non rapproché", ids,
+                         entete=f"Session lue sur la transaction chez lomi : {_e(sess_lue)}\n" if sess_lue else "")
             return {"received": True}
         elif not paiement.environnement_conforme(pay):
             # Ligne ouverte dans un autre environnement lomi (ou sans environnement) :
@@ -1613,10 +1627,12 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 else:
                     try:
                         lecture = lomi.lire_paiement_verifie(session_id=sess, tx_id=tx)
-                    except lomi.LomiError as e:
-                        # Événement non enregistré : lomi rejouera. Le client a peut-être payé :
-                        # l'opérateur est prévenu tout de suite (I1), une fois par jour.
-                        logger.error("Webhook lomi : relecture du paiement %s impossible (%s)", ident, e)
+                    except Exception as e:
+                        # Toute erreur (LomiError ou inattendue) : événement non enregistré,
+                        # lomi rejouera. Le client a peut-être payé : l'opérateur est prévenu
+                        # tout de suite (I1), une fois par jour.
+                        logger.error("Webhook lomi : relecture du paiement %s impossible (%s)",
+                                     ident, _cause_lomi(e))
                         paiement.signaler_non_conclu(ident, "relecture chez lomi impossible", _ids_lomi(ids))
                         raise HTTPException(status_code=500, detail="Relecture du paiement impossible")
                 # Écritures différées jusqu'au commit : un conflit d'unicité y est traité.

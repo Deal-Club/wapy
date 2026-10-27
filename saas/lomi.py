@@ -286,13 +286,44 @@ def _nombre(v) -> float:
     la notation exponentielle et le reste : la relecture est alors « indéterminée »."""
     if isinstance(v, bool):
         return 0
-    if isinstance(v, (int, float)):
-        x = float(v)
-    elif isinstance(v, str) and _NOMBRE_TEXTE.match(v.strip()):
-        x = float(v.strip())
-    else:
+    try:
+        if isinstance(v, (int, float)):
+            x = float(v)  # un entier JSON géant lève OverflowError : absent
+        elif isinstance(v, str) and _NOMBRE_TEXTE.match(v.strip()):
+            x = float(v.strip())
+        else:
+            return 0
+    except (ValueError, OverflowError, TypeError):
         return 0
     return x if math.isfinite(x) and x > 0 else 0
+
+
+def _rembourse(v):
+    """Montant remboursé d'une transaction : 0 si absent, nul ou vide ; le nombre s'il
+    est lisible et positif ; None (illisible : rien n'est conclu) pour tout le reste."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return 0
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            x = float(v)
+        elif isinstance(v, str) and _NOMBRE_TEXTE.match(v.strip()):
+            x = float(v.strip())
+        else:
+            return None
+    except (ValueError, OverflowError, TypeError):
+        return None
+    if not math.isfinite(x) or x < 0:
+        return None
+    return int(x) if x.is_integer() else x
+
+
+def _est_paiement(o: dict) -> bool:
+    """Confirmé sur le sandbox (27/10/2026) : notre encaissement est de type « payment ».
+    Type absent : toléré ; tout autre type (remboursement, versement...) : pas un paiement."""
+    genre = o.get("transaction_type")
+    return genre is None or (isinstance(genre, str) and genre.strip().lower() == "payment")
 
 
 def _arrondi(x: float) -> int:
@@ -327,6 +358,8 @@ def _transaction(o: dict, tx_demande: str = "") -> dict:
         # Session portée par la transaction, jamais l'argument de l'appelant.
         "session_id": _txt(meta.get("checkoutSessionId")) or _txt(o.get("checkout_session_id")),
         "environnement": env.strip().lower() if isinstance(env, str) else "",
+        # Confirmé sur le sandbox : `refunded_amount` (0). > 0 : décision manuelle.
+        "montant_rembourse": _rembourse(o.get("refunded_amount")),
     }
 
 
@@ -338,15 +371,24 @@ LISTE_PAGES_MAX = 3
 _PRIORITE = {"completed": 0, "held": 1, "pending": 2}
 
 
-def _transactions_de_session(session_id: str) -> list:
-    """Transactions (normalisées) de la session, lues dans GET /transactions.
+def _rang(tx: dict) -> int:
+    return _PRIORITE.get(tx["statut"], len(_PRIORITE))
+
+
+def _transactions_de_session(session_id: str) -> tuple:
+    """(transactions normalisées de la session, recherche tronquée), lues dans GET /transactions.
 
     Confirmé sur le sandbox (27/10/2026) : la session ne donne pas sa transaction et
     la liste ignore les filtres de session (`checkout_session_id`, `checkoutSessionId`,
     `session_id`) : elle est filtrée ICI, sur metadata.checkoutSessionId.
-    Au plus LISTE_PAGES_MAX pages ; liste illisible : LomiError ; rien trouvé : [].
+    Dédoublonnées par `transaction_id` (une page rendue deux fois, un curseur ignoré
+    ou tournant ne font jamais un « double paiement ») ; une même transaction vue deux
+    fois garde son état le plus avancé ; une entrée sans identifiant est ignorée.
+    Tronquée : la liste annonçait une suite (`has_more`) qui n'a pas été lue (pages
+    épuisées, curseur absent ou répété) ; « rien trouvé » n'y vaut pas « rien chez lomi ».
+    Liste illisible : LomiError. Une entrée étrange est ignorée, jamais fatale.
     """
-    trouvees, curseur, vus = [], None, set()
+    par_id, curseur, vus = {}, None, set()
     for _page in range(LISTE_PAGES_MAX):
         params = {"limit": LISTE_LIMITE}
         if curseur is not None:
@@ -357,22 +399,28 @@ def _transactions_de_session(session_id: str) -> list:
         if not isinstance(donnees, list):
             raise LomiError("liste de transactions lomi inattendue")
         for brute in donnees:
-            brute = _dict(brute)
-            # Confirmé sur le sandbox : notre encaissement est de type « payment ». Une
-            # autre écriture de la même session (un remboursement, par exemple) n'est
-            # jamais prise pour le paiement.
-            genre = brute.get("transaction_type")
-            if genre is not None and (not isinstance(genre, str) or genre.strip().lower() != "payment"):
-                continue
-            tx = _transaction(brute)
-            if tx["session_id"] == session_id:
-                trouvees.append(tx)
+            try:
+                brute = _dict(brute)
+                # Une autre écriture de la même session (un remboursement, par exemple)
+                # n'est jamais prise pour le paiement.
+                if not _est_paiement(brute):
+                    continue
+                tx = _transaction(brute)
+                if tx["session_id"] != session_id or not tx["tx_id"]:
+                    continue
+                deja = par_id.get(tx["tx_id"])
+                if deja is None or _rang(tx) < _rang(deja):
+                    par_id[tx["tx_id"]] = tx
+            except Exception:
+                continue  # une entrée étrange ne casse jamais la lecture de la liste
+        if page.get("has_more") is not True:
+            return list(par_id.values()), False
         suivant = _txt(page.get("next_cursor"))
-        if page.get("has_more") is not True or not suivant or suivant in vus:
-            break
+        if not suivant or suivant in vus:
+            return list(par_id.values()), True
         vus.add(suivant)
         curseur = suivant
-    return trouvees
+    return list(par_id.values()), True
 
 
 def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
@@ -384,13 +432,16 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
     exister ; sa `metadata.wapy_ref` est rendue dans `ref_session`), puis sa
     transaction est cherchée dans la liste des transactions (priorité completed >
     held > pending > autres). Aucune transaction : `statut` « inconnu » (jamais
-    completed sur la foi de la session), `source` « session ». Deux transactions
-    `completed` : `statut` « inconnu », `ambigu` vrai, aucune n'est choisie.
+    completed sur la foi de la session), `source` « session », ou « liste_tronquee »
+    si la liste n'a pas pu être lue jusqu'au bout. Deux transactions `completed`
+    DISTINCTES : `statut` « inconnu », `ambigu` vrai, aucune n'est choisie.
 
-    Retour : statut, montant (net arrondi), montant_net (exact), montant_brut, devise,
-    ref (metadata.wapy_ref de la transaction, "" : lomi ne l'y met pas), session_id
-    (portée par la transaction, jamais l'argument), tx_id, environnement (de la
-    transaction), statut_session, ref_session, source, ambigu.
+    Retour : statut, montant (net arrondi), montant_net (exact), montant_brut,
+    montant_rembourse (None : illisible), devise, ref (metadata.wapy_ref de la
+    transaction, "" : lomi ne l'y met pas), session_id (portée par la transaction,
+    jamais l'argument), tx_id, environnement (de la transaction), statut_session,
+    ref_session, source, ambigu, par_liste (transaction trouvée dans la liste),
+    tronquee (recherche incomplète).
     """
     if not configure():
         raise LomiError("lomi non configuré")
@@ -399,26 +450,31 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
             raise LomiError("identifiant de paiement invalide")
     if not tx_id and not session_id:
         raise LomiError("identifiant de paiement manquant")
+    vide = {"statut": "inconnu", "montant": 0, "montant_net": 0, "montant_brut": 0, "montant_rembourse": 0,
+            "devise": "", "ref": "", "tx_id": "", "session_id": "", "environnement": "", "statut_session": "",
+            "ref_session": "", "source": "session", "ambigu": False, "par_liste": False, "tronquee": False}
     if tx_id:
         # Confirmé sur le sandbox (27/10/2026) : GET /transactions/{transaction_id}.
-        tx = _transaction(_deballer(_get(f"/transactions/{tx_id}")), tx_id)
-        return dict(tx, statut_session="", ref_session="", source="transaction", ambigu=False)
+        o = _deballer(_get(f"/transactions/{tx_id}"))
+        lu = _txt(o.get("transaction_id"))
+        if lu and lu != tx_id:
+            # Jamais une autre transaction que celle demandée (ni décidée ni notée).
+            raise LomiError("lomi a rendu une autre transaction que celle demandée")
+        if not _est_paiement(o):
+            return dict(vide, source="transaction")  # pas un paiement : rien à conclure ni à noter
+        return dict(vide, **_transaction(o, tx_id), source="transaction")
     # Confirmé sur le sandbox (27/10/2026) : GET /checkout-sessions/{checkout_session_id},
     # `status` et notre `metadata.wapy_ref` ; aucun identifiant de transaction.
     session = _deballer(_get(f"/checkout-sessions/{session_id}"))
-    statut_session = _statut(session.get("status"))
-    ref_session = _ref(session)
-    vide = {"statut": "inconnu", "montant": 0, "montant_net": 0, "montant_brut": 0, "devise": "", "ref": "",
-            "tx_id": "", "session_id": "", "environnement": "", "statut_session": statut_session,
-            "ref_session": ref_session, "source": "session", "ambigu": False}
-    trouvees = _transactions_de_session(session_id)
+    vide.update(statut_session=_statut(session.get("status")), ref_session=_ref(session))
+    trouvees, tronquee = _transactions_de_session(session_id)
+    vide["tronquee"] = tronquee
     if not trouvees:
-        return vide
+        return dict(vide, source="liste_tronquee" if tronquee else "session")
     if sum(1 for tx in trouvees if tx["statut"] == "completed") > 1:
-        # Deux encaissements pour une session : rien n'est deviné, l'opérateur décide.
+        # Deux encaissements distincts pour une session : rien n'est deviné, l'opérateur décide.
         return dict(vide, source="transactions", ambigu=True)
-    tx = min(trouvees, key=lambda t: _PRIORITE.get(t["statut"], len(_PRIORITE)))
-    return dict(tx, statut_session=statut_session, ref_session=ref_session, source="transaction", ambigu=False)
+    return dict(vide, **min(trouvees, key=_rang), source="transaction", par_liste=True)
 
 
 def verifier_signature(secret: str, corps: bytes, signature: str) -> bool:

@@ -977,3 +977,93 @@ def test_reel_plusieurs_transactions_completed_indetermine_et_alerte_une_fois(sf
     textes = _envoyer(s, alertes)
     assert len(textes) == 1 and "plusieurs transactions" in textes[0]
     assert s.get(models.Subscription, t.id).status == "trial"
+
+
+# --- Revue, 2e passe : nouvel essai dans la même session, remboursement partiel -------
+
+@pytest.mark.parametrize("statut_tx", ["failed", "expired"])
+@pytest.mark.parametrize("statut_session, age_h, tronquee, issue", [
+    ("pending", 1, False, "attente"),     # session encore ouverte : le client peut réessayer
+    ("inconnu", 1, False, "attente"),
+    ("completed", 1, False, "attente"),   # session payée : un échec lu ne ferme jamais
+    ("failed", 1, False, "FERMEE"),       # session terminée (échouée, annulée)
+    ("expired", 1, False, "FERMEE"),      # session expirée
+    ("pending", 25, False, "FERMEE"),     # plus de 24 h sans transaction completed
+    ("expired", 1, True, "attente"),      # recherche tronquée : jamais fermée sur cette base
+    ("pending", 25, True, "attente"),
+])
+def test_r2_echec_lu_par_la_liste_ne_ferme_que_si_la_session_est_finie(
+        sf, alertes, statut_tx, statut_session, age_h, tronquee, issue):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    p.created_at = MAINTENANT - timedelta(hours=age_h)
+    s.commit()
+    lu = _lecture_reelle(statut=statut_tx, statut_session=statut_session, par_liste=True, tronquee=tronquee)
+    attendu = statut_tx if issue == "FERMEE" else issue
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == attendu
+    assert p.status == ("pending" if issue == "attente" else statut_tx)
+    assert s.get(models.Subscription, t.id).status == "trial"
+
+
+@pytest.mark.parametrize("statut_tx", ["failed", "expired"])
+def test_r2_echec_lu_par_identifiant_ferme_comme_avant(sf, alertes, statut_tx):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = _lecture_reelle(statut=statut_tx, statut_session="", par_liste=False)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == statut_tx
+
+
+def test_r2_nouvel_essai_dans_la_meme_session_active_ensuite(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    echec = _lecture_reelle(statut="failed", tx_id="tx_essai_1", statut_session="pending", par_liste=True)
+    assert paiement.traiter_lecture(s, p, echec, MAINTENANT) == "attente"
+    s.commit()
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(par_liste=True), MAINTENANT) == "completed"
+    assert (p.status, p.provider_tx_id) == ("completed", reel.TX_ID)
+    assert s.get(models.Subscription, t.id).status == "active"
+
+
+@pytest.mark.parametrize("rembourse", [458.98, 9900, 1])
+def test_r2_transaction_remboursee_en_partie_n_active_jamais(sf, alertes, rembourse):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = _lecture_reelle(montant_rembourse=rembourse)
+    for _ in range(2):
+        assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "indetermine"
+        assert (p.status, p.provider_tx_id) == ("pending", None)
+    assert s.get(models.Subscription, t.id).status == "trial"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 1 and "remboursée en partie" in textes[0] and "décision manuelle" in textes[0]
+
+
+def test_r2_alerte_de_remboursement_meme_apres_une_autre_relecture_incomplete(sf, alertes):
+    # L'alerte de remboursement est explicite : une alerte « incomplète » antérieure ne la masque pas.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(devise=""), MAINTENANT) == "indetermine"
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(montant_rembourse=100), MAINTENANT) == "indetermine"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 2 and "remboursée en partie" in textes[1]
+
+
+@pytest.mark.parametrize("rembourse", [None, "100", True, float("nan")])
+def test_r2_remboursement_illisible_n_active_jamais(sf, alertes, rembourse):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(montant_rembourse=rembourse), MAINTENANT) == "indetermine"
+    assert s.get(models.Subscription, t.id).status == "trial"
+
+
+@pytest.mark.parametrize("rembourse", [0, 0.0])
+def test_r2_sans_remboursement_active(sf, alertes, rembourse):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(montant_rembourse=rembourse), MAINTENANT) == "completed"

@@ -56,8 +56,11 @@ Les variables `RELANCE_*` et `SUPPORT_WHATSAPP` du compose ne changent pas.
   longtemps ; l'identifiant d'événement empêche tout second effet).
 - Événements traités : `PAYMENT_SUCCEEDED` (la TRANSACTION est relue chez lomi
   avant toute activation), `PAYMENT_FAILED` (rien d'écrit, la ligne reste en
-  attente). `REFUND_*` et `DISPUTE_*` : alerte Telegram seulement, aucun
-  changement automatique.
+  attente ; non rapproché, il n'est que journalisé). `REFUND_*` et `DISPUTE_*` :
+  alerte Telegram seulement, aucun changement automatique.
+- Toute erreur de relecture (lomi injoignable, réponse inattendue, autre
+  transaction que celle demandée, erreur interne) : 500, événement non noté
+  (lomi rejoue), alerte « succès signé non conclu ».
 - Corps limité à 1 Mio.
 - Journaux bornés : « non configuré » une fois par heure, « signature invalide »
   une fois par minute.
@@ -98,11 +101,31 @@ marque `# Confirmé sur le sandbox (27/10/2026)`.
 - **Liste** `GET /transactions?limit=N` (200) : `{"object": "list", "data": [...],
   "has_more": ..., "next_cursor": ..., "limit": N}`. Les filtres de session
   (`checkout_session_id`, `checkoutSessionId`, `session_id`) sont ignorés par
-  lomi : Wapy filtre lui-même sur `metadata.checkoutSessionId`. Relecture par
-  session (rattrapage, ou webhook sans transaction) : la session, puis au plus
-  3 pages de 50 transactions ; priorité completed > held > pending > autres ;
-  deux transactions `completed` pour une session : rien n'est activé, alerte
+  lomi : Wapy filtre lui-même sur `metadata.checkoutSessionId` (et sur
+  `transaction_type` = « payment »). Relecture par session (rattrapage, ou webhook
+  sans transaction) : la session, puis au plus 3 pages de 50 transactions,
+  dédoublonnées par `transaction_id` (une page rendue deux fois n'est jamais un
+  double paiement) ; priorité completed > held > pending > autres ; deux
+  transactions `completed` DISTINCTES pour une session : rien n'est activé, alerte
   « relecture incomplète » ; aucune : la ligne reste en attente.
+- **Recherche tronquée** : 3 pages lues et `has_more` encore vrai (ou curseur
+  absent ou répété) : « rien trouvé » n'y vaut jamais « rien chez lomi ». La ligne
+  n'est ni fermée ni expirée sur cette base ; alerte « recherche incomplète », une
+  fois par ligne et par jour.
+- **Nouvel essai dans la même session** : un échec (`failed`, `expired`) lu sur une
+  transaction trouvée par la session ne ferme la ligne que si la session est
+  terminée (échouée, annulée, expirée) ou si la ligne a plus de 24 h ; tant que la
+  session est ouverte, le client peut réessayer. Le webhook `PAYMENT_FAILED`
+  n'écrit toujours rien.
+- **Session payée sans transaction** : session `completed` mais aucune transaction
+  trouvée (recherche complète ou tronquée) : jamais d'activation ; après 30 min,
+  alerte « session payée, transaction introuvable », une fois par ligne et par jour.
+- **Remboursements** : `refunded_amount` (0 sur le paiement réel). Une transaction
+  `completed` avec un montant remboursé > 0, ou illisible, n'active jamais :
+  alerte « transaction remboursée en partie : décision manuelle », la ligne reste
+  en attente.
+- **Lecture par identifiant** : la transaction rendue doit être celle demandée
+  (sinon erreur, rien n'est noté) et de type « payment » (type absent toléré).
 - **Webhook** `PAYMENT_SUCCEEDED` : un `id` d'enveloppe et l'identifiant de
   transaction, mais ni notre `wapy_ref` ni de session lisibles. Wapy relit alors
   la transaction et retrouve la ligne par `metadata.checkoutSessionId` (une seule
@@ -130,9 +153,15 @@ usage live :
    statuts autres que « completed » (table `_STATUTS` de `saas/lomi.py`).
 4. **Pagination de la liste** : nom du paramètre de page suivante (supposé
    `cursor`, valeur de `next_cursor`) et ordre de la liste (plus récentes
-   d'abord, supposé). Où ajuster : `_transactions_de_session` dans `saas/lomi.py`.
-   Si la transaction n'est pas dans les 3 premières pages, la ligne reste en
-   attente (alerte quotidienne après 24 h).
+   d'abord, supposé). À vérifier avec `GET /transactions?limit=2`, puis
+   `GET /transactions?limit=2&cursor=<next_cursor>` : la seconde page doit
+   donner deux AUTRES transactions, plus anciennes. Où ajuster :
+   `_transactions_de_session` dans `saas/lomi.py`. Si le paramètre est faux, la
+   même page revient (dédoublonnée, sans faux double paiement) et la recherche est
+   tronquée : la ligne reste en attente, alerte « recherche incomplète ».
+   Sont aussi à observer : la reprise d'un paiement échoué dans la même session
+   (nouvelle transaction ? même session ?) et l'effet d'un remboursement sur la
+   transaction (`status`, `refunded_amount`).
 5. **Emplacement exact des champs du webhook** dans `data` : où ajuster,
    `extraire_identifiants` dans `saas/lomi.py`.
 
@@ -168,6 +197,10 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
    sandbox encore en attente ne sont plus jamais conclues (alerte « autre
    environnement ») : les clore à la main,
    `UPDATE payments SET status='expired' WHERE provider='lomi' AND environnement='sandbox' AND status='pending';`
+   DÉSACTIVER le webhook du sandbox dans le tableau de bord lomi : si lomi garde le
+   même `whsec_...`, un événement sandbox signé passe la signature sous
+   `LOMI_ENV=live`, sa transaction est relue sur l'API live (404) : 500 et alerte
+   « succès signé non conclu » à chaque rejeu, jusqu'à ce que ce webhook soit coupé.
 8. Repli à tout moment : `BILLING_PROVIDER=geniuspay` puis
    `docker compose up -d api`. GARDER les clés lomi pendant le repli : les
    paiements lomi déjà ouverts restent relus par le rattrapage et le webhook.
@@ -179,11 +212,13 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 
 | Alerte | Quoi faire |
 |---|---|
-| Paiement lomi non rapproché | Le webhook ne correspond à aucune ligne Wapy, même après relecture de sa transaction (session inconnue). Un identifiant manquant s'affiche « absent ». Chercher le paiement dans lomi ; si c'est un client, activer à la main. |
+| Paiement lomi non rapproché | Un succès (`PAYMENT_SUCCEEDED`) ne correspond à aucune ligne Wapy, même après relecture de sa transaction (la session lue est alors indiquée). Un identifiant manquant s'affiche « absent ». Chercher le paiement dans lomi ; si c'est un client, activer à la main. Un `PAYMENT_FAILED` non rapproché n'est que journalisé (INFO). |
+| Paiement à vérifier : session payée, transaction introuvable | lomi montre la session `completed` mais aucune transaction de paiement n'a été trouvée (après 30 min). Rien n'est activé. Une alerte par ligne et par jour. Vérifier dans lomi, activer ou rembourser à la main. |
+| Paiement à vérifier : recherche incomplète | La liste des transactions n'a été lue qu'en partie (3 pages) sans transaction concluante pour la session. Ni fermée ni expirée. Une alerte par ligne et par jour. Vérifier dans lomi ; si cela dure, voir le point 4 des points non confirmés. |
 | Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable, y compris la relecture de la transaction qui sert à retrouver la ligne). Le client a peut-être payé. Une alerte par paiement (ou par transaction) et par jour. Vérifier dans lomi. |
 | Paiement à vérifier : anomalie | Montant (net à plus d'1 XOF du prix et brut différent), devise, référence, session, référence de la session ou environnement de la transaction différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
 | Paiement à vérifier : deja_inclus | Option déjà incluse dans la formule du client. Rembourser, ou créditer. |
-| Paiement à vérifier : relecture incomplète (indetermine) | lomi n'a pas donné la référence ou la session, le montant ou la devise de la transaction, ou un environnement inconnu ; ou lomi montre plusieurs transactions `completed` pour la même session (double paiement possible : vérifier et rembourser). La ligne reste en attente et est relue ; si l'alerte persiste, regarder le paiement chez lomi. Peut signaler un champ à corriger dans `lire_paiement_verifie`. |
+| Paiement à vérifier : relecture incomplète (indetermine) | lomi n'a pas donné la référence ou la session, le montant ou la devise de la transaction, ou un environnement inconnu ; ou lomi montre plusieurs transactions `completed` distinctes pour la même session (double paiement possible : vérifier et rembourser) ; ou la transaction est remboursée en partie (« décision manuelle » : activer ou non à la main). La ligne reste en attente et est relue ; si l'alerte persiste, regarder le paiement chez lomi. Peut signaler un champ à corriger dans `lire_paiement_verifie`. |
 | Paiement lomi : signaux contradictoires | Succès annoncé, échec relu sur la transaction (webhook), ou ligne fermée par le rattrapage après un succès signé (« client peut-être payé »). Rien d'appliqué : vérifier dans lomi. |
 | Paiement lomi : double débit possible | Une ligne déjà traitée, une autre transaction (certaine) signalée. Vérifier dans lomi et rembourser si besoin. |
 | Paiement lomi d'un autre environnement | Ligne ouverte en sandbox lue en live (ou l'inverse, ou sans environnement). Une alerte par ligne. Vérifier dans le tableau de bord de l'environnement de la ligne, puis activer, rembourser ou clore à la main. |
@@ -203,8 +238,9 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 - Seule la transaction décide. Une ligne sans transaction connue est relue par sa
   session (existence, référence) puis par la liste des transactions (jusqu'à
   4 appels à lomi par ligne et par cycle). Une session seule ne ferme jamais une
-  ligne, sauf une session expirée sans aucune transaction trouvée, au-delà de 2 h ;
-  elle n'active jamais.
+  ligne, sauf une session expirée sans aucune transaction trouvée (liste lue
+  jusqu'au bout), au-delà de 2 h ; elle n'active jamais. Une recherche tronquée
+  ne ferme ni n'expire jamais une ligne.
 - Une ligne sans identifiant lomi (création jamais aboutie) expire à 24 h, sans
   relecture.
 - Au-delà de 24 h, une transaction encore `pending` expire la ligne. Un paiement
