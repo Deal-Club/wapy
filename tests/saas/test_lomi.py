@@ -964,7 +964,7 @@ def test_support_filtres_jamais_crus_sur_parole(monkeypatch, filtre_ignore):
 
 @pytest.mark.parametrize("statut_session, avec_echecs, deuxieme", [
     ("failed", False, True),       # session échouée/annulée : l'échec lu ferme la ligne (I3)
-    ("open", True, True),          # ligne de 24 h ou plus : pending/failed comptent
+    ("open", True, True),          # ligne de plus de 2 h : held/pending/failed comptent
     ("open", False, False),        # ligne récente, session ouverte : rien de plus à apprendre
     ("completed", True, False),    # session payée : jamais fermée, inutile
     ("expired", True, True),       # 4e passe : session expirée, plus de 2 h : held/pending empêchent la fermeture

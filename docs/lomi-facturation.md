@@ -225,6 +225,11 @@ Confirmés depuis (27/10/2026, API réelle) et retirés de cette liste : format 
 activations (ligne de paiement, puis établissement) ; PostgreSQL détecterait un
 interblocage et annulerait l'un des deux (aucun mauvais résultat), à aligner.
 
+À faire (différé) : le webhook GeniusPay (`async`) fait son travail en base de façon
+synchrone ; depuis les verrous (ligne de paiement, établissement), une livraison qui
+en chevauche une autre attend son verrou dans la boucle d'événements. À passer dans
+un pool de fils (`run_in_threadpool`, comme le webhook lomi), avec un `lock_timeout`.
+
 Une fois la vraie réponse vue, consigner le format constaté, ajouter un test avec
 la réponse réelle (sans clé ni donnée personnelle), et remplacer le commentaire
 « À confirmer » par « Confirmé sur le sandbox ».
@@ -282,8 +287,8 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 | Paiement à vérifier : session payée côté lomi mais transaction completed introuvable | lomi montre la session `completed` mais la transaction lue n'est pas `completed` (premier essai échoué, second invisible ou au webhook perdu), ou aucune n'est trouvée ; constaté sur deux lectures de suite, 30 min au moins après la première. Rien n'est activé, la ligne n'est jamais fermée ni expirée. Une alerte par ligne et par jour. Vérifier dans lomi, activer ou rembourser à la main, puis clore la ligne (étape 9). |
 | Paiement lomi : recherche incomplète (récapitulatif) | Des lignes (60 min ou plus, ou session terminée) ont été relues sans transaction concluante, la liste n'ayant été lue qu'en partie (3 pages). Nombre et 10 numéros au plus ; un récapitulatif par jour. Ni fermées ni expirées (sauf la règle ci-dessous). Une ligne de 24 h ou plus tronquée après le récapitulatif du jour a l'alerte « en attente depuis plus de 24 h ». Si cela dure : la ligne est plus ancienne qu'environ 150 paiements (voir « Recherche tronquée »). |
 | Paiement à vérifier : session terminée chez lomi, transaction en cours | Session expirée, échouée ou annulée, mais transaction `held` ou `pending` : la ligne n'est pas fermée. Une alerte par ligne et par jour. Vérifier dans lomi : activer si le paiement aboutit, sinon rembourser ou clore la ligne (étape 9). |
-| Facturation lomi : limite de débit lomi persistante | lomi répond 429 depuis 1 h au moins (ou 15 cycles de suite) : lectures suspendues, N paiements non relus. Une alerte par jour. Chercher qui consomme la clé (voir « Dépannage »). |
-| Paiement lomi : ligne(s) expirée(s), session lomi terminée | Recherche tronquée, mais lomi dit la session expirée, échouée ou annulée depuis plus de 24 h : la ligne est expirée (une alerte par cycle qui en expire). Rien n'a été activé. Si un client a malgré tout payé, vérifier dans lomi et activer à la main. |
+| Facturation lomi : limite de débit lomi persistante | lomi répond 429 depuis 1 h au moins (horloge, depuis le premier 429 ; ou 15 cycles interrompus de suite) sans aucune lecture réussie entre-temps : lectures suspendues, N paiements non relus (date affichée si la suspension a commencé la veille). Une alerte par jour. Chercher qui consomme la clé (voir « Dépannage »). |
+| Paiement lomi : ligne(s) expirée(s), session lomi terminée | lomi dit la session expirée, échouée ou annulée et la ligne a plus de 24 h sans transaction completed : recherche tronquée (règle (b)), ou transaction restée `pending` (règle des 24 h, après les alertes « transaction en cours »). La ligne est expirée (une alerte par cycle qui en expire, numéros seulement). Rien n'a été activé. Si un client a malgré tout payé, vérifier dans lomi et activer à la main. |
 | Rattrapage lomi saturé | Plus de lignes à relire qu'un cycle n'en sert (20 par cycle, budget de 30 s, ou plus de 2000 en attente). Toutes restent relues, les jamais relues d'abord, mais plus lentement. Une alerte par jour : chercher pourquoi tant de paiements restent en attente. |
 | Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable, y compris la relecture de la transaction qui sert à retrouver la ligne). Le client a peut-être payé. Une alerte par paiement (ou par transaction) et par jour. Vérifier dans lomi. |
 | Paiement à vérifier : anomalie | Montant (net à plus d'1 XOF du prix et brut différent), devise, référence, session, référence de la session ou environnement de la transaction différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
@@ -318,8 +323,10 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
   dont 5 réservées aux lignes de 24 h ou plus.
 - Limite de débit lomi (429) : le cycle s'arrête et reprend après le délai donné
   par lomi (`Retry-After`, 300 s au plus) ; journal WARNING ; jamais compté par
-  ligne. Suspension d'une heure ou plus (ou 15 cycles de suite) : alerte « limite de
-  débit lomi persistante », une par jour ; un cycle sans 429 remet le compte à zéro.
+  ligne. Suspension d'une heure ou plus, mesurée à l'horloge depuis le premier 429
+  (ou 15 cycles interrompus de suite) : alerte « limite de débit lomi persistante », une
+  par jour. Seule une lecture lomi réussie y met fin ; un cycle où rien n'est à relire
+  (la ligne du 429 attend son délai) ne remet rien à zéro.
 - Deux paiements différents du même établissement activés en même temps : la
   ligne de l'établissement est verrouillée (`FOR NO KEY UPDATE`, après celle du
   paiement) et l'abonnement relu, aucun droit payé n'est perdu. Webhook GeniusPay :

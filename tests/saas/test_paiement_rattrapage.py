@@ -1714,6 +1714,9 @@ def test_r4_regle_b_ferme_sur_une_transaction_non_retenue(sf, monkeypatch, alert
     _lomi_reel(monkeypatch, pages, session=_session("expired"))
     assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
     assert _en_base(sf, p)[0] == "expired"
+    # 5e passe : l'expiration figure dans l'alerte regroupée « expirée(s) ».
+    expirees = [a for a in alertes if "session lomi terminée" in a]
+    assert len(expirees) == 1 and f"n°{p.id}" in expirees[0]
 
 
 def test_r4_ligne_tronquee_apres_le_recapitulatif_du_jour_est_signalee(sf, monkeypatch, alertes):
@@ -1817,3 +1820,122 @@ def test_r4_session_expiree_lomi_applique_le_filtre_completed(sf, monkeypatch, a
     else:
         assert bilan["fermes"] == 0 and _en_base(sf, p)[0] == "pending"
         assert len([a for a in alertes if EN_COURS in a]) == 1
+
+
+# --- Revue, 5e passe : 429 persistant à la cadence réelle (2 min) ---------------------------
+
+PERSISTANTE = "limite de débit lomi persistante"
+
+
+def _cadence(sf, lire, debut, minutes, pas=2):
+    """Un rattrapage toutes les `pas` minutes pendant `minutes` ; rend les instants."""
+    instants = [debut + timedelta(minutes=m) for m in range(0, minutes + 1, pas)]
+    for now in instants:
+        paiement.rattraper(sf, now=now, lecteur=lire)
+    return instants
+
+
+def _premiere_alerte(sf, lire, alertes, debut, minutes, pas=2):
+    """Instant du premier cycle après lequel une alerte « persistante » est partie."""
+    premiere = None
+    for m in range(0, minutes + 1, pas):
+        now = debut + timedelta(minutes=m)
+        paiement.rattraper(sf, now=now, lecteur=lire)
+        if premiere is None and [a for a in alertes if PERSISTANTE in a]:
+            premiere = now
+    return premiere
+
+
+def test_r5_429_persistant_ligne_de_3h_une_alerte_apres_une_heure(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(hours=3))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    premiere = _premiere_alerte(sf, lire, alertes, MAINTENANT, 3 * 60)
+    assert premiere is not None and timedelta(hours=1) <= premiere - MAINTENANT < timedelta(hours=1, minutes=6)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1  # une seule sur 3 h (même jour)
+    assert len(lire.appels) > 20  # une tentative toutes les 5 à 6 min, jamais plus souvent
+    assert not [a for a in alertes if IMPOSSIBLE in a] and paiement._ERREURS_CONSECUTIVES == {}
+
+
+@pytest.mark.parametrize("retry_after", [60, 300])
+def test_r5_429_persistant_ligne_de_25h(sf, alertes, retry_after):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(lomi.LomiLimiteError(retry_after))
+    premiere = _premiere_alerte(sf, lire, alertes, MAINTENANT, 3 * 60)
+    assert premiere is not None and timedelta(hours=1) <= premiere - MAINTENANT < timedelta(hours=1, minutes=6)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1
+    assert len(lire.appels) == 4  # une tentative par heure (0, 1 h, 2 h, 3 h)
+
+
+def test_r5_cycles_sans_rien_a_relire_ne_remettent_pas_a_zero(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(hours=3))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    etat = dict(paiement._LIMITE_DEBIT)
+    assert etat["depuis"] == MAINTENANT and etat["cycles"] == 1
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire)  # rien de dû
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=4), lecteur=lire)
+    assert len(lire.appels) == 1
+    assert (paiement._LIMITE_DEBIT["depuis"], paiement._LIMITE_DEBIT["cycles"]) == (MAINTENANT, 1)
+
+
+def test_r5_api_retablie_remet_a_zero_et_une_alerte_par_jour(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(minutes=10))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    # Jour 1 : 70 min de 429 -> une alerte.
+    _cadence(sf, lire, MAINTENANT, 70)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1
+    # Une lecture réussie : remise à zéro.
+    lire.reponse = {"statut": "pending"}
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=72), lecteur=lire)
+    assert "depuis" not in paiement._LIMITE_DEBIT and "cycles" not in paiement._LIMITE_DEBIT
+    # Nouvel épisode le même jour, 2 h : pas de seconde alerte ce jour-là.
+    lire.reponse = lomi.LomiLimiteError(60)
+    _cadence(sf, lire, MAINTENANT + timedelta(minutes=74), 120)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1
+    # Le lendemain, l'épisode continue : une alerte (une seule), datée de la veille.
+    _cadence(sf, lire, MAINTENANT.replace(hour=0, minute=0) + timedelta(days=1), 30)
+    persistantes = [a for a in alertes if PERSISTANTE in a]
+    assert len(persistantes) == 2
+    assert MAINTENANT.strftime("%d/%m") in persistantes[1]  # l'épisode a commencé la veille
+
+
+def test_r5_echec_autre_qu_une_limite_ne_remet_pas_a_zero(sf, alertes):
+    # Seule une lecture RÉUSSIE prouve que lomi répond de nouveau.
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(minutes=10))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    lire.reponse = lomi.LomiError("lomi a répondu HTTP 503")
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire)
+    assert paiement._LIMITE_DEBIT["depuis"] == MAINTENANT
+
+
+@pytest.mark.parametrize("statut_session", ["expired", "failed"])
+def test_r5_expiration_a_24h_d_une_session_terminee_dans_l_alerte_regroupee(sf, monkeypatch, alertes, statut_session):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=25))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="pending")])}, session=_session(statut_session))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "expired"
+    expirees = [a for a in alertes if "session lomi terminée" in a]
+    assert len(expirees) == 1 and f"n°{p.id}" in expirees[0]
+    assert not [a for a in alertes if EN_COURS in a]  # pas de « rien n'a été fermé » dans le même cycle
+
+
+def test_r5_expiration_a_24h_session_ouverte_reste_un_simple_journal(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=25))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="pending")])}, session=_session("open"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "expired" and alertes == []

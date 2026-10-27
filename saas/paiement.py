@@ -68,8 +68,9 @@ _SIGNALEMENTS_LIGNE: dict = {}
 _SESSIONS_PAYEES_VUES: dict = {}
 # Récapitulatifs du rattrapage (recherches incomplètes, saturation) : motif -> jour du dernier.
 _RECAPITULATIFS: dict = {}
-# Constats d'un cycle de rattrapage, remis à zéro au début de chaque cycle.
-_CYCLE: dict = {"tronquees": [], "expirees": []}
+# Constats d'un cycle de rattrapage, remis à zéro au début de chaque cycle
+# (`lectures_ok` : relectures lomi abouties, sans 429).
+_CYCLE: dict = {"tronquees": [], "expirees": [], "lectures_ok": 0}
 # Limite de débit lomi (429) : {"jusqu_a": instant avant lequel rien n'est relu,
 # "depuis": premier cycle interrompu, "cycles": cycles interrompus de suite,
 # "alerte": jour de la dernière alerte « persistante »}.
@@ -909,6 +910,7 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
         avec_echecs = (payment.created_at is not None
                        and now - payment.created_at > RATTRAPAGE_SESSION_EXPIREE)
         lecture = lire(session_id=sess, tx_id=tx, depuis=payment.created_at, avec_echecs=avec_echecs)
+    _CYCLE["lectures_ok"] = _CYCLE.get("lectures_ok", 0) + 1  # lomi a répondu (pas de 429)
     lecture = lecture if isinstance(lecture, dict) else {}
     payment = s.get(models.Payment, ident)
     if payment is None or payment.status != "pending":
@@ -942,7 +944,10 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
         if issue not in ("attente", "indetermine"):
             return None  # ligne tenue ailleurs ou déjà traitée : rien de plus
         if vieille and issue == "attente" and statut == "pending" and not tronquee and not payee:
-            return _expirer(s, payment, now)  # rien de payé en vue chez lomi après 24 h
+            # Rien de payé en vue chez lomi après 24 h. Session terminée (des alertes ont pu
+            # dire « rien n'a été fermé ») : l'expiration figure dans l'alerte regroupée.
+            expiree = _expirer(s, payment, now)
+            return "expire_session_finie" if expiree and statut_session in _SESSIONS_FINIES else expiree
         signalee = en_recapitulatif = False
         if payee and statut != "completed" and lecture.get("ambigu") is not True:
             signalee = _session_payee_introuvable(s, payment, lecture, now, tronquee, vieille)
@@ -1097,7 +1102,7 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
     horloge = horloge or time.monotonic
     debut = horloge()
     choix, eligibles, total = [], 0, 0
-    _CYCLE["tronquees"], _CYCLE["expirees"] = [], []
+    _CYCLE["tronquees"], _CYCLE["expirees"], _CYCLE["lectures_ok"] = [], [], 0
     try:
         _autres_environnements(session_factory)
     except Exception as e:
@@ -1131,10 +1136,14 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
             bilan[cle] += 1
     if limite_atteinte:
         _cycle_limite(session_factory, now)
-    else:
-        # Cycle mené sans 429 : la suspension (s'il y en avait une) est finie.
+    elif _CYCLE["lectures_ok"]:
+        # Au moins une lecture a abouti sans 429 : lomi répond, la suspension est finie.
         _LIMITE_DEBIT.pop("depuis", None)
         _LIMITE_DEBIT.pop("cycles", None)
+    elif "depuis" in _LIMITE_DEBIT:
+        # Rien de dû ce cycle-ci (la ligne du 429 attend son délai) : aucune preuve que
+        # lomi répond, l'état reste tel quel ; seule la durée est réévaluée.
+        _cycle_limite(session_factory, now, compter=False)
     _recapituler(now, max(limite, 0), eligibles, total, budget_atteint)
     if bilan["actives"] or bilan["fermes"]:
         logger.info("Rattrapage lomi : %s", bilan)
@@ -1145,15 +1154,18 @@ RATTRAPAGE_LIMITE_DUREE = timedelta(hours=1)  # suspension par 429 : alerte au-d
 RATTRAPAGE_LIMITE_CYCLES = 15                 # ... ou après tant de cycles interrompus de suite
 
 
-def _cycle_limite(session_factory, now) -> None:
-    """Un cycle de plus interrompu (ou sauté) par la limite de débit lomi. Les 429 ne
-    comptent jamais par ligne ; une suspension longue (1 h, ou 15 cycles de suite)
-    prévient l'opérateur, une fois par jour. Ne lève jamais."""
+def _cycle_limite(session_factory, now, compter: bool = True) -> None:
+    """Un cycle de plus interrompu (ou sauté) par la limite de débit lomi (`compter`),
+    ou un cycle sans rien de dû pendant la suspension (durée seulement réévaluée).
+    Les 429 ne comptent jamais par ligne ; une suspension longue (1 h d'horloge depuis
+    le premier 429, ou 15 cycles interrompus de suite) prévient l'opérateur, une fois
+    par jour. Seule une lecture réussie y met fin (`rattraper`). Ne lève jamais."""
     try:
         depuis = _LIMITE_DEBIT.setdefault("depuis", now)
-        _LIMITE_DEBIT["cycles"] = _LIMITE_DEBIT.get("cycles", 0) + 1
+        if compter:
+            _LIMITE_DEBIT["cycles"] = _LIMITE_DEBIT.get("cycles", 0) + 1
         longue = (now - depuis >= RATTRAPAGE_LIMITE_DUREE
-                  or _LIMITE_DEBIT["cycles"] >= RATTRAPAGE_LIMITE_CYCLES)
+                  or _LIMITE_DEBIT.get("cycles", 0) >= RATTRAPAGE_LIMITE_CYCLES)
         if not longue or _LIMITE_DEBIT.get("alerte") == now.date():
             return
         _LIMITE_DEBIT["alerte"] = now.date()
@@ -1168,10 +1180,13 @@ def _cycle_limite(session_factory, now) -> None:
                 _fermer(s)
         except Exception as e:
             logger.error("Rattrapage lomi : comptage des paiements en attente impossible (%s)", type(e).__name__)
+        # Suspension commencée un autre jour : la date aussi.
+        quand = (depuis.strftime("%H:%M") if depuis.date() == now.date()
+                 else depuis.strftime("le %d/%m à %H:%M"))
         logger.error("Rattrapage lomi : limite de débit lomi persistante depuis %s (%d cycle(s))",
-                     depuis.strftime("%H:%M"), _LIMITE_DEBIT["cycles"])
+                     quand, _LIMITE_DEBIT.get("cycles", 0))
         alerter("⚠️ <b>Facturation lomi : limite de débit lomi persistante</b>\n"
-                f"Lectures suspendues depuis {depuis.strftime('%H:%M')} (UTC), {n} paiement(s) lomi en "
+                f"Lectures suspendues depuis {quand} (UTC), {n} paiement(s) lomi en "
                 "attente non relus (lomi répond 429). Les webhooks répondent 500 et seront rejoués. "
                 "Chercher qui consomme la clé lomi (autre script, boucle) ; voir « Dépannage ».")
     except Exception as e:
@@ -1187,7 +1202,8 @@ def _numeros(idents: list, n: int = 10) -> str:
 def _recapituler(now, limite: int, eligibles: int, total: int, budget_atteint: bool) -> None:
     """Alertes regroupées d'un cycle, envoyées après tous ses commits. Ne lève jamais.
 
-    - lignes expirées (recherche tronquée, session lomi terminée depuis plus de 24 h) :
+    - lignes de session lomi terminée expirées à 24 h ou plus (recherche tronquée, ou
+      transaction restée en attente) :
       une alerte par cycle qui en a expiré (chaque ligne n'expire qu'une fois) ;
     - recherches incomplètes : un récapitulatif par jour au plus (nombre + 10 numéros) ;
     - saturation (plus de lignes à relire qu'un cycle n'en sert) : une alerte par jour au plus.
@@ -1198,9 +1214,10 @@ def _recapituler(now, limite: int, eligibles: int, total: int, budget_atteint: b
         if expirees:
             alerter("⚠️ <b>Paiement lomi : ligne(s) expirée(s), session lomi terminée</b>\n"
                     f"{len(expirees)} paiement(s) : {_numeros(expirees)}.\n"
-                    "lomi dit la session expirée, échouée ou annulée depuis plus de 24 h (liste des "
-                    "transactions lue en partie). Rien n'a été activé. Si un client a malgré tout payé : "
-                    "vérifier dans le tableau de bord lomi, puis activer à la main.")
+                    "lomi dit la session expirée, échouée ou annulée, la ligne a plus de 24 h et aucune "
+                    "transaction completed n'a été vue (liste lue en partie, ou transaction restée en "
+                    "attente). Rien n'a été activé. Si un client a malgré tout payé : vérifier dans le "
+                    "tableau de bord lomi, puis activer à la main.")
         tronquees = list(dict.fromkeys(_CYCLE["tronquees"]))
         if tronquees and _RECAPITULATIFS.get("recherche") != jour:
             _RECAPITULATIFS["recherche"] = jour
@@ -1212,7 +1229,8 @@ def _recapituler(now, limite: int, eligibles: int, total: int, budget_atteint: b
                     f"transactions lomi n'ayant été lue qu'en partie ({lomi.LISTE_PAGES_MAX} pages) : "
                     f"{_numeros(tronquees)}.\n"
                     "Rien n'a été fermé ni activé ; ces lignes restent relues. Un récapitulatif par "
-                    "jour. Voir « Pagination de la liste » dans le runbook (paramètre `cursor`, ordre).")
+                    "jour. Voir « Recherche tronquée » (section « Formats confirmés sur le sandbox ») "
+                    "dans le runbook.")
         if ((eligibles > limite or budget_atteint or total > RATTRAPAGE_CANDIDATS_MAX)
                 and _RECAPITULATIFS.get("sature") != jour):
             _RECAPITULATIFS["sature"] = jour
