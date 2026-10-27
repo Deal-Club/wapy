@@ -1351,6 +1351,8 @@ def test_r2_recherche_tronquee_ne_ferme_ni_n_expire_jamais(sf, monkeypatch, aler
     assert _en_base(sf, p)[:3] == ("pending", None, "trial")
     if statut_session != "completed":  # session payée : son alerte propre, après deux relectures
         assert any(RECHERCHE in a for a in alertes)
+    else:  # 4e passe : à la première lecture, c’est l’alerte « plus de 24 h » qui part
+        assert len([a for a in alertes if GARDE in a]) == 1
 
 
 @pytest.mark.parametrize("statut_tx", ["failed", "pending"])
@@ -1638,3 +1640,180 @@ def test_support_rattrapage_429_arrete_le_cycle_et_n_escalade_pas(sf, alertes, j
     paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=30), lecteur=lire)
     assert len(lire.appels) == 5 + len(lignes)
     assert all(_en_base(sf, p)[0] == "pending" for p in lignes)
+
+
+# --- Revue, 4e passe ---------------------------------------------------------------------
+
+EN_COURS = "transaction en cours"  # alerte : session terminée chez lomi, transaction held/pending
+
+
+@pytest.mark.parametrize("statut_tx", ["held", "pending"])
+def test_r4_session_expiree_avec_transaction_en_cours_jamais_fermee_a_2h(sf, monkeypatch, alertes, statut_tx):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=3))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status=statut_tx)])}, session=_session("expired"))
+    for m in (0, 5):
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=m))["fermes"] == 0
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    en_cours = [a for a in alertes if EN_COURS in a]
+    assert len(en_cours) == 1 and statut_tx in en_cours[0]  # une alerte par ligne et par jour
+
+
+def test_r4_session_expiree_transaction_held_apres_24h_gardee_et_alertee_chaque_jour(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=25))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="held")])}, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, gardes=1)
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1))
+    assert _en_base(sf, p)[0] == "pending"
+    assert len([a for a in alertes if EN_COURS in a]) == 2
+    assert not [a for a in alertes if GARDE in a and EN_COURS not in a]  # pas de seconde alerte du jour
+
+
+def test_r4_session_expiree_seulement_un_echec_fermee(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=3))
+    _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="failed")])}, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "failed"
+
+
+def test_r4_session_expiree_sans_aucune_transaction_expiree_a_2h(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=3))
+    _lomi_reel(monkeypatch, {None: reel.liste([])}, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "expired"
+    assert alertes == []
+
+
+def test_r4_regle_b_ne_ferme_jamais_une_transaction_held(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=30))
+    pages = dict(TRONQUEE)
+    pages[None] = reel.liste([reel.transaction(status="held")], has_more=True, next_cursor="c1")
+    _lomi_reel(monkeypatch, pages, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, gardes=1)
+    assert _en_base(sf, p)[0] == "pending"
+    assert len([a for a in alertes if EN_COURS in a]) == 1
+    assert not [a for a in alertes if "session lomi terminée" in a]
+
+
+@pytest.mark.parametrize("statut_tx", ["pending", "failed", "expired"])
+def test_r4_regle_b_ferme_sur_une_transaction_non_retenue(sf, monkeypatch, alertes, statut_tx):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=30))
+    pages = dict(TRONQUEE)
+    pages[None] = reel.liste([reel.transaction(status=statut_tx)], has_more=True, next_cursor="c1")
+    _lomi_reel(monkeypatch, pages, session=_session("expired"))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == "expired"
+
+
+def test_r4_ligne_tronquee_apres_le_recapitulatif_du_jour_est_signalee(sf, monkeypatch, alertes):
+    s = sf()
+    t = _etablissement(s)
+    a = _paiement(s, t, plan="essentiel", session_id="cs_matin", age=timedelta(hours=2))
+    # B est créée 30 min après MAINTENANT : 23 h 30 au 2e jour, 24 h 31 une heure plus tard.
+    b = _paiement(s, t, plan="essentiel", session_id="cs_soir", age=timedelta(minutes=-30))
+    tronquees = {"cs_matin"}
+
+    def get(url, params=None, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        if chemin.startswith("/checkout-sessions/"):
+            sid = chemin.rsplit("/", 1)[1]
+            etat["derniere"] = sid
+            return _RepReelle(dict(reel.copie(reel.SESSION), status="open", checkout_session_id=sid))
+        if etat["derniere"] in tronquees:
+            return _RepReelle(TRONQUEE[(params or {}).get("cursor")])
+        return _RepReelle(reel.liste([]))
+
+    etat = {"derniere": ""}
+    monkeypatch.setattr(requests, "get", get)
+    paiement.rattraper(sf, now=MAINTENANT)
+    recaps = [x for x in alertes if RECHERCHE in x]
+    assert len(recaps) == 1 and f"n°{a.id}" in recaps[0]
+    # 2e jour, matin : récapitulatif avec A (26 h) ; B (23 h 30) lue en entier, rien à dire.
+    alertes.clear()
+    jour2 = MAINTENANT + timedelta(days=1)
+    paiement.rattraper(sf, now=jour2)
+    assert len(alertes) == 1 and RECHERCHE in alertes[0] and f"n°{a.id}" in alertes[0]
+    # Une heure plus tard, B (24 h 31) devient tronquée : le récapitulatif du jour est parti,
+    # B n'est pas passée sous silence (alerte « plus de 24 h ») ; A, déjà récapitulée, rien.
+    alertes.clear()
+    tronquees.add("cs_soir")
+    paiement.rattraper(sf, now=jour2 + timedelta(hours=1, minutes=1))
+    assert len(alertes) == 1 and GARDE in alertes[0] and b.wapy_ref in alertes[0]
+    # Cycle suivant de la journée : pas de déluge.
+    paiement.rattraper(sf, now=jour2 + timedelta(hours=2, minutes=2))
+    assert len(alertes) == 1
+
+
+def test_r4_limite_de_debit_persistante_une_alerte_par_jour(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    debut = datetime(2026, 10, 26, 0, 30)
+    lignes = [_paiement(s, t, age=timedelta(minutes=10 + i), maintenant=debut) for i in range(3)]
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    for h in range(48):
+        paiement.rattraper(sf, now=debut + timedelta(hours=h), lecteur=lire)
+    persistantes = [a for a in alertes if "limite de débit lomi persistante" in a]
+    assert len(persistantes) == 2  # le 26 (à 1 h 30, après une heure) et le 27
+    assert "00:30" in persistantes[0] and "3 paiement(s)" in persistantes[0]
+    assert not [a for a in alertes if IMPOSSIBLE in a]  # jamais d'escalade par ligne
+    assert paiement._ERREURS_CONSECUTIVES == {}
+    # Un cycle sans 429 remet le compte à zéro : un nouvel épisode recommence de zéro.
+    lire.reponse = {"statut": "pending"}
+    paiement.rattraper(sf, now=debut + timedelta(hours=48), lecteur=lire)
+    lire.reponse = lomi.LomiLimiteError(60)
+    paiement.rattraper(sf, now=debut + timedelta(hours=49), lecteur=lire)
+    paiement.rattraper(sf, now=debut + timedelta(hours=49, minutes=30), lecteur=lire)
+    assert len([a for a in alertes if "limite de débit lomi persistante" in a]) == 2
+    assert all(_en_base(sf, p)[0] in ("pending", "expired") for p in lignes)
+
+
+def test_r4_limite_de_debit_quinze_cycles_de_suite_alerte(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(minutes=10))
+    lire = _Lecteur(lomi.LomiLimiteError(1))
+    for i in range(14):
+        paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2 * i), lecteur=lire)
+    assert not [a for a in alertes if "limite de débit lomi persistante" in a]  # 14 cycles, 26 min
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=28), lecteur=lire)
+    assert len([a for a in alertes if "limite de débit lomi persistante" in a]) == 1
+
+
+@pytest.mark.parametrize("statut_tx, ferme", [("held", False), ("pending", False), ("failed", True), (None, True)])
+def test_r4_session_expiree_lomi_applique_le_filtre_completed(sf, monkeypatch, alertes, statut_tx, ferme):
+    """F1 : lomi applique `status=completed` ; une transaction held/pending n'apparaît que
+    dans la seconde liste, qui doit être lue avant la règle des 2 h."""
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, age=timedelta(hours=3))
+    txs = [] if statut_tx is None else [reel.transaction(status=statut_tx)]
+    listes = []
+
+    def get(url, params=None, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        if chemin.startswith("/checkout-sessions/"):
+            return _RepReelle(_session("expired"))
+        params = dict(params or {})
+        listes.append(params)
+        return _RepReelle(reel.liste([x for x in txs if "status" not in params or x["status"] == params["status"]]))
+
+    monkeypatch.setattr(requests, "get", get)
+    bilan = paiement.rattraper(sf, now=MAINTENANT)
+    assert len(listes) == 2 and "status" not in listes[1]  # seconde liste, sans filtre de statut
+    if ferme:
+        assert bilan == dict(VIDE, fermes=1)
+        assert _en_base(sf, p)[0] == ("failed" if statut_tx else "expired")
+    else:
+        assert bilan["fermes"] == 0 and _en_base(sf, p)[0] == "pending"
+        assert len([a for a in alertes if EN_COURS in a]) == 1

@@ -1156,9 +1156,85 @@ def test_r3_appliquer_verrouille_l_etablissement(sf, monkeypatch):
     def execute(stmt, *a, **k):
         verrou = getattr(stmt, "_for_update_arg", None)
         if verrou is not None:
-            verrous.append((stmt.column_descriptions[0]["entity"].__name__, bool(verrou.skip_locked)))
+            verrous.append((stmt.column_descriptions[0]["entity"].__name__, bool(verrou.skip_locked),
+                            bool(verrou.key_share)))
         return vrai_execute(stmt, *a, **k)
 
     monkeypatch.setattr(s, "execute", execute)
     assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "completed"
-    assert verrous == [("Payment", True), ("Tenant", False)]
+    # 4e passe : établissement en FOR NO KEY UPDATE (key_share), ligne de paiement inchangée.
+    assert verrous == [("Payment", True, False), ("Tenant", False, True)]
+
+
+# --- Revue, 4e passe -------------------------------------------------------------------
+
+def test_r4_verrou_de_l_etablissement_en_for_no_key_update_sur_postgresql(sf, monkeypatch):
+    from sqlalchemy.dialects import postgresql
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    sql = []
+    vrai_execute = s.execute
+
+    def execute(stmt, *a, **k):
+        if getattr(stmt, "_for_update_arg", None) is not None:
+            sql.append(str(stmt.compile(dialect=postgresql.dialect())))
+        return vrai_execute(stmt, *a, **k)
+
+    monkeypatch.setattr(s, "execute", execute)
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "completed"
+    assert sql[0].endswith("FOR UPDATE SKIP LOCKED") and sql[1].endswith("FOR NO KEY UPDATE")
+
+
+def test_r4_etablissement_introuvable_sous_le_verrou_est_anomalie(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = models.Payment(tenant_id=t.id + 999, provider="lomi", kind="subscription", plan="pro", addons=[],
+                       amount=billing.price_for("pro", []), currency="XOF", status="pending",
+                       wapy_ref=uuid.uuid4().hex)
+    s.add(p)
+    s.commit()
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "anomalie"
+    assert p.status == "anomalie"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 1 and "établissement introuvable" in textes[0]
+
+
+def test_r4_geniuspay_deux_livraisons_qui_se_chevauchent_une_seule_application(sf_fichier, alertes, monkeypatch):
+    """La seconde livraison passe le contrôle « déjà traité » AVANT que la première
+    ne valide ; elle relit ensuite la ligne sous verrou et répond already-processed,
+    au lieu de rejuger la montée en gamme (anomalie + fausse alerte « rembourser »)."""
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.orm import Session
+    sf = sf_fichier
+    monkeypatch.setenv("GENIUSPAY_WEBHOOK_SECRET", "whsec_op")
+    c = TestClient(create_app(session_factory=sf))
+    s = sf()
+    t = _etablissement(s, statut="active", plan="pro", fin=datetime.utcnow() + timedelta(days=20))
+    s.add(models.Payment(tenant_id=t.id, provider="geniuspay", reference="R-up", amount=25000, status="pending"))
+    s.commit()
+    meta = {"tenant_id": t.id, "plan": "business", "kind": "upgrade"}
+    codes = []
+    etat = {"interne": False}
+
+    def chevauchement(orm_execute_state):
+        # Premier chargement de l'établissement par la livraison externe (après son
+        # contrôle « déjà traité ») : la livraison interne passe entièrement.
+        if (etat["interne"] or not orm_execute_state.is_select
+                or orm_execute_state.bind_mapper is None
+                or orm_execute_state.bind_mapper.class_ is not models.Tenant):
+            return
+        etat["interne"] = True
+        codes.append(_geniuspay(c, "R-up", meta).json())
+
+    sa_event.listen(Session, "do_orm_execute", chevauchement)
+    try:
+        externe = _geniuspay(c, "R-up", meta).json()
+    finally:
+        sa_event.remove(Session, "do_orm_execute", chevauchement)
+    assert codes == [{"status": "ok"}]
+    assert externe == {"status": "already-processed"}
+    v = sf()
+    assert v.query(models.Payment).filter_by(reference="R-up").one().status == "completed"
+    assert v.get(models.Subscription, t.id).plan == "business"
+    assert alertes == []

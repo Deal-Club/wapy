@@ -1424,6 +1424,19 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
                 # sur les colonnes de la ligne. Règles d'application : saas/paiement.py.
                 addons = [meta.get("addon")] if kind == "addon" else (meta.get("addons") or [])
                 intent = {"kind": kind, "plan": meta.get("plan") or "", "addons": addons}
+                if pay is not None:
+                    # Une livraison en double qui chevauche la première attendrait le verrou de
+                    # l'établissement (`appliquer`), puis rejugerait sur l'abonnement validé et
+                    # écraserait son `completed` (anomalie, fausse alerte) : la ligne est donc
+                    # verrouillée (FOR UPDATE, avec attente) et relue avant d'appliquer. Ordre
+                    # des verrous : ligne de paiement, puis établissement, comme pour lomi.
+                    from sqlalchemy import select as _select
+                    pay = s.execute(
+                        _select(models.Payment).where(models.Payment.id == pay.id)
+                        .with_for_update().execution_options(populate_existing=True)
+                    ).scalar_one_or_none()
+                    if pay is None or pay.status in paiement.TRANCHES:
+                        return {"status": "already-processed"}
                 # Ligne jamais enregistrée : on applique quand même, sur une ligne
                 # transitoire qui n'est pas ajoutée à la session (rien d'écrit en plus).
                 cible = pay if pay is not None else models.Payment(

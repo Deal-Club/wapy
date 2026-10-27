@@ -406,8 +406,11 @@ def _transaction(o: dict, tx_demande: str = "") -> dict:
 
 
 LISTE_LIMITE = 50     # transactions par page de GET /transactions
-# Pages lues au plus pour retrouver la transaction d'une session. À confirmer : ordre
-# de la liste (les plus récentes d'abord, supposé) ; au-delà, la ligne reste en attente.
+# Pages lues au plus pour retrouver la transaction d'une session ; au-delà, la recherche
+# est tronquée. Confirmé sur le sandbox (27/10/2026) : liste des plus récentes aux plus
+# anciennes (created_at décroissant). Avec un `startDate` seul, une ligne plus ancienne
+# qu'environ 150 paiements completed est donc toujours tronquée (un `endDate` pourra
+# être ajouté une fois la durée de vie des sessions vérifiée).
 LISTE_PAGES_MAX = 3
 # Priorité quand une session a plusieurs transactions : la plus avancée l'emporte.
 _PRIORITE = {"completed": 0, "held": 1, "pending": 2}
@@ -431,6 +434,17 @@ def _plus_restrictive(a: dict, b: dict) -> dict:
 MARGE_HORLOGE = timedelta(hours=1)
 
 
+def _utc_naif(d) -> "datetime | None":
+    """Date en UTC sans fuseau (comme en base) : sans fuseau, elle est supposée UTC ;
+    avec, convertie en UTC. None pour tout ce qui n'est pas une date. Ne lève jamais."""
+    if not isinstance(d, datetime):
+        return None
+    try:
+        return d.astimezone(timezone.utc).replace(tzinfo=None) if d.tzinfo is not None else d
+    except (ValueError, OverflowError):
+        return None
+
+
 def _date_utc(v) -> "datetime | None":
     """Date ISO-8601 d'une entrée lomi, en UTC sans fuseau (comme en base) ; None si illisible."""
     if not isinstance(v, str) or not v.strip():
@@ -439,9 +453,20 @@ def _date_utc(v) -> "datetime | None":
         d = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
-    if d.tzinfo is not None:
-        d = d.astimezone(timezone.utc).replace(tzinfo=None)
-    return d
+    return _utc_naif(d)
+
+
+def _avant(brute: dict, seuil: "datetime | None") -> bool:
+    """L'entrée est datée d'avant `seuil`. Isolé : un doute (date absente, illisible,
+    comparaison impossible) répond faux, c'est-à-dire « on continue de paginer » ;
+    il ne fait jamais perdre l'entrée elle-même."""
+    if seuil is None:
+        return False
+    try:
+        cree = _date_utc(brute.get("created_at"))
+        return cree is not None and cree < seuil
+    except Exception:
+        return False
 
 
 def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
@@ -461,8 +486,8 @@ def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
     épuisées, curseur absent ou répété) ; « rien trouvé » n'y vaut pas « rien chez lomi ».
     `depuis` (création de la ligne) : une entrée datée (`created_at`) de plus d'une
     heure avant elle arrête la pagination après sa page, la recherche est alors
-    complète (les pages suivantes sont plus anciennes encore). À confirmer : ordre de
-    la liste ; sans date lisible, la pagination continue (bornée à LISTE_PAGES_MAX).
+    complète (les pages suivantes sont plus anciennes encore : ordre confirmé sur le
+    sandbox) ; sans date lisible, la pagination continue (bornée à LISTE_PAGES_MAX).
     Liste illisible : LomiError. Une entrée étrange est ignorée, jamais fatale.
 
     Confirmé par le support lomi (27/10/2026) : seuls les filtres `provider`, `status`,
@@ -473,12 +498,14 @@ def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
     """
     par_id = {} if par_id is None else par_id
     curseur, vus, completed_sans_id = None, set(), False
-    seuil = depuis - MARGE_HORLOGE if isinstance(depuis, datetime) else None
+    depuis = _utc_naif(depuis)
+    seuil = depuis - MARGE_HORLOGE if depuis is not None else None
     for _page in range(LISTE_PAGES_MAX):
         params = {"limit": LISTE_LIMITE, **(filtres or {})}
         if curseur is not None:
-            # À confirmer (le support lomi n'a pas répondu) : nom du paramètre de page
-            # suivante (`cursor`). Faux, la même page revient : dédoublonnée, 3 pages au plus.
+            # Confirmé sur le sandbox (27/10/2026) : `cursor=<next_cursor>` (pages
+            # distinctes, `has_more` faux à la dernière). Une page rendue deux fois
+            # resterait dédoublonnée, 3 pages au plus.
             params["cursor"] = curseur
         page = _get("/transactions", params)
         donnees = page.get("data")
@@ -486,12 +513,9 @@ def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
             raise LomiError("liste de transactions lomi inattendue")
         avant_la_ligne = False
         for brute in donnees:
+            brute = _dict(brute)
+            avant_la_ligne = avant_la_ligne or _avant(brute, seuil)
             try:
-                brute = _dict(brute)
-                if seuil is not None:
-                    cree = _date_utc(brute.get("created_at"))
-                    if cree is not None and cree < seuil:
-                        avant_la_ligne = True
                 # Une autre écriture de la même session (un remboursement, par exemple)
                 # n'est jamais prise pour le paiement.
                 if not _est_paiement(brute):
@@ -541,8 +565,8 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
     tronquee (recherche incomplète), completed_sans_id (une entrée `completed` sans
     identifiant pour la session). `depuis` : création de la ligne (`startDate` de la
     liste et arrêt anticipé de la pagination, voir `_transactions_de_session`).
-    `avec_echecs` (ligne de 24 h ou plus) : sans transaction completed, la liste est
-    relue sans filtre de statut (pending, failed). Une limite de débit (429) lève
+    `avec_echecs` (ligne de plus de 2 h) : sans transaction completed, la liste est
+    relue sans filtre de statut (held, pending, failed). Une limite de débit (429) lève
     LomiLimiteError.
     """
     if not configure():
@@ -573,17 +597,25 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "dateti
     vide.update(statut_session=statut_session, ref_session=_ref(session))
     # Confirmé par le support lomi : pas de filtre de session ; d'abord les paiements
     # `completed` créés depuis la ligne (5 min de marge), filtrés ensuite ici.
+    # Confirmé sur le sandbox (27/10/2026) : `startDate` au format AAAA-MM-JJTHH:MM:SSZ
+    # avec `status=completed&type=payment` rend 200 et la bonne transaction.
+    depuis = _utc_naif(depuis)  # sans fuseau : UTC ; avec : converti
     filtres = {"status": "completed", "type": "payment"}
-    if isinstance(depuis, datetime):
-        filtres["startDate"] = (depuis - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if depuis is not None:
+        try:
+            filtres["startDate"] = (depuis - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (ValueError, OverflowError):
+            pass  # date hors bornes : sans `startDate`, la liste reste lue (bornée à 3 pages)
     par_id = {}
     _trouvees, tronquee, completed_sans_id = _transactions_de_session(session_id, depuis, filtres, par_id)
     if (not any(tx["statut"] == "completed" for tx in par_id.values()) and statut_session != "completed"
-            and statut_session != "expired" and (statut_session == "failed" or avec_echecs)):
+            and (statut_session == "failed" or avec_echecs)):
         # Seconde requête, sans filtre de statut, seulement quand un échec ou une attente
         # change la décision : session échouée ou annulée (l'échec ferme la ligne), ou
-        # ligne de 24 h ou plus (`avec_echecs` : pending l'expire, failed la ferme).
-        # Session payée : jamais fermée ; expirée : la règle des 2 h suffit.
+        # ligne de plus de 2 h (`avec_echecs`) : une session expirée n'est fermée par la
+        # règle des 2 h que si aucune transaction held ou pending n'existe (invisibles
+        # au filtre `completed`) ; à 24 h, pending expire la ligne, failed la ferme.
+        # Session payée : jamais fermée, inutile.
         sans_statut = {k: v for k, v in filtres.items() if k != "status"}
         _t, tronquee_2, sans_id_2 = _transactions_de_session(session_id, depuis, sans_statut, par_id)
         tronquee, completed_sans_id = tronquee or tronquee_2, completed_sans_id or sans_id_2

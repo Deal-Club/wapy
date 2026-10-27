@@ -134,7 +134,7 @@ def test_cle_de_test_refusee_en_live(monkeypatch):
     assert lomi.configure() is False
 
 
-def test_live_sans_base_refuse(monkeypatch):
+def test_live_sans_base_vise_l_adresse_live_par_defaut(monkeypatch):
     # Confirmé par le support lomi (27/10/2026) : sans LOMI_API_BASE, le live vise
     # https://api.lomi.africa (auparavant : refusé faute d'adresse).
     monkeypatch.setenv("LOMI_ENV", "live")
@@ -967,7 +967,8 @@ def test_support_filtres_jamais_crus_sur_parole(monkeypatch, filtre_ignore):
     ("open", True, True),          # ligne de 24 h ou plus : pending/failed comptent
     ("open", False, False),        # ligne récente, session ouverte : rien de plus à apprendre
     ("completed", True, False),    # session payée : jamais fermée, inutile
-    ("expired", True, False),      # session expirée : la règle des 2 h suffit
+    ("expired", True, True),       # 4e passe : session expirée, plus de 2 h : held/pending empêchent la fermeture
+    ("expired", False, False),     # session expirée récente : aucune règle de fermeture ne s'applique encore
 ])
 def test_support_seconde_requete_sans_statut_seulement_si_utile(monkeypatch, statut_session, avec_echecs, deuxieme):
     echec = reel.transaction(transaction_id="tx_f", status="failed")
@@ -1070,3 +1071,40 @@ def test_support_la_cle_choisit_l_environnement(monkeypatch, mode, cle, base, at
 def test_support_sandbox_garde_son_adresse(monkeypatch):
     monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.africa")
     assert lomi.base_url() == "https://sandbox.api.lomi.africa"
+
+
+# --- Revue, 4e passe ------------------------------------------------------------------
+
+from datetime import timezone as _tz  # noqa: E402
+
+
+@pytest.mark.parametrize("depuis, attendu", [
+    (_dt(2026, 10, 27, 9, 1, 0, tzinfo=_tz.utc), "2026-10-27T08:56:00Z"),
+    (_dt(2026, 10, 27, 10, 1, 0, tzinfo=_tz(timedelta(hours=1))), "2026-10-27T08:56:00Z"),  # converti en UTC
+    (_dt(2026, 10, 27, 9, 1, 0), "2026-10-27T08:56:00Z"),                                  # sans fuseau : UTC
+])
+def test_r4_depuis_avec_ou_sans_fuseau_normalise_en_utc(monkeypatch, depuis, attendu):
+    cree = dict(reel.copie(reel.TRANSACTION), created_at="2026-10-27T09:02:00+00:00")
+    vus = _routeur_filtres(monkeypatch, reel.SESSION, _filtrees([cree]))
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=depuis)
+    assert (r["statut"], r["tx_id"]) == ("completed", reel.TX_ID)  # jamais perdue par une comparaison
+    assert vus[1][1]["startDate"] == attendu
+
+
+@pytest.mark.parametrize("cree", ["2026-10-27T09:02:00", "2026-10-27T09:02:00+00:00", "2026-10-27T09:02:00Z",
+                                  "pas une date", 5])
+def test_r4_comparaison_de_dates_ne_perd_jamais_une_entree(monkeypatch, cree):
+    tx = dict(reel.copie(reel.TRANSACTION), created_at=cree)
+    _routeur_filtres(monkeypatch, reel.SESSION, _filtrees([tx]))
+    depuis = _dt(2026, 10, 27, 9, 1, 0, tzinfo=_tz.utc)
+    assert lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=depuis)["statut"] == "completed"
+
+
+def test_r4_arret_de_pagination_avec_depuis_conscient_du_fuseau(monkeypatch):
+    vieux = reel.transaction(transaction_id="tx_vieux", session="cs_vieux", created_at="2026-10-27T05:00:00Z")
+    appels = _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                           pages={None: reel.liste([vieux], has_more=True, next_cursor="c1"),
+                                  "c1": reel.liste([reel.TRANSACTION])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=_dt(2026, 10, 27, 9, 0, 0, tzinfo=_tz.utc))
+    assert appels == [f"/checkout-sessions/{reel.SESSION_ID}", ("liste", None)]
+    assert r["tronquee"] is False

@@ -107,10 +107,15 @@ marque `# Confirmé sur le sandbox (27/10/2026)`.
   `GET /transactions?status=completed&type=payment&startDate=<création de la ligne
   moins 5 min>&limit=50`, au plus 3 pages ; Wapy revérifie lui-même statut, type
   (« payment ») et `metadata.checkoutSessionId` (un filtre ignoré ne change que le
-  nombre d'entrées lues). Une seconde liste, sans filtre de statut, seulement si
-  aucun `completed` n'est trouvé et que la session est échouée/annulée, ou la
-  ligne âgée de 24 h ou plus (session ni payée ni expirée) : c'est là qu'un échec
-  ou une attente change la décision. Entrées dédoublonnées par `transaction_id`
+  nombre d'entrées lues). Confirmé sur le sandbox (27/10/2026) : `startDate` au
+  format `AAAA-MM-JJTHH:MM:SSZ` avec `status=completed&type=payment` rend 200 et la
+  bonne transaction ; `cursor=<next_cursor>` pagine (pages distinctes, `has_more`
+  faux à la dernière) ; la liste va des plus récentes aux plus anciennes
+  (`created_at` décroissant). Une seconde liste, sans filtre de statut, seulement si
+  aucun `completed` n'est trouvé, que la session n'est pas payée, et qu'elle est
+  échouée/annulée ou que la ligne a plus de 2 h : c'est là qu'une transaction
+  `held`, `pending` ou `failed` change la décision (une `held` ou `pending` empêche
+  la règle des 2 h de fermer une session expirée). Entrées dédoublonnées par `transaction_id`
   (une page rendue deux fois n'est jamais un double paiement ; à rang égal, la copie
   la plus restrictive, par exemple le remboursement le plus élevé) ; priorité
   completed > held > pending > autres ; deux transactions `completed` DISTINCTES pour
@@ -121,11 +126,23 @@ marque `# Confirmé sur le sandbox (27/10/2026)`.
 - **Recherche tronquée** : 3 pages lues et `has_more` encore vrai (ou curseur
   absent ou répété) : « rien trouvé » n'y vaut jamais « rien chez lomi ». La ligne
   n'est ni fermée ni expirée sur cette base, sauf si lomi dit lui-même la session
-  terminée (expirée, échouée, annulée) et que la ligne a plus de 24 h : elle
-  expire alors, avec une alerte (regroupée par cycle). Les autres lignes
-  tronquées (60 min ou plus, ou session terminée) sont regroupées dans un
-  récapitulatif « recherche incomplète », un par jour au plus ; jamais d'alerte
-  pour une session ouverte de moins de 60 min.
+  terminée (expirée, échouée, annulée), que la ligne a plus de 24 h et qu'aucune
+  transaction retenue (`held`) n'a été vue : elle expire alors, avec une alerte
+  (regroupée par cycle). Les autres lignes tronquées (60 min ou plus, ou session
+  terminée) sont regroupées dans un récapitulatif « recherche incomplète », un par
+  jour au plus ; une ligne de 24 h ou plus tronquée APRÈS le récapitulatif du jour a
+  l'alerte ordinaire « en attente depuis plus de 24 h » ; jamais d'alerte pour une
+  session ouverte de moins de 60 min. Avec la liste des plus récentes d'abord et un
+  `startDate` seul, une ligne plus ancienne qu'environ 150 paiements `completed` est
+  toujours tronquée : une session payée garde son alerte propre et une session
+  terminée expire avec une alerte. Un `endDate` (création + durée de vie de la
+  session + marge) pourra être ajouté une fois cette durée vérifiée.
+- **Session terminée, transaction en cours** : session expirée, échouée ou annulée
+  mais une transaction `held` ou `pending` (vue dans la seconde liste) : la ligne
+  n'est pas fermée par la règle des 2 h ; alerte « session terminée chez lomi,
+  transaction en cours », une fois par ligne et par jour. À 24 h, une transaction
+  encore `pending` expire la ligne (règle d'avant ; un webhook tardif peut encore
+  l'activer, une ligne `expired` n'étant pas tranchée) ; une `held` la garde.
 - **Nouvel essai dans la même session** : un échec (`failed`, `expired`) lu sur une
   transaction trouvée par la session ne ferme la ligne que si la session est
   terminée (échouée, annulée, expirée) ou si la ligne a plus de 24 h ; tant que la
@@ -194,20 +211,19 @@ usage live :
 
 1. **Sessions abandonnées** : statut d'une session jamais payée ou expirée, et
    statuts autres que « completed » (table `_STATUTS` de `saas/lomi.py`).
-2. **Pagination de la liste** (le support n'a pas répondu) : nom du paramètre de
-   page suivante (supposé `cursor`, valeur de `next_cursor`) et ordre de la liste
-   (plus récentes d'abord, supposé). À vérifier avec `GET /transactions?limit=2`,
-   puis `GET /transactions?limit=2&cursor=<next_cursor>` : la seconde page doit
-   donner deux AUTRES transactions, plus anciennes. Où ajuster :
-   `_transactions_de_session` dans `saas/lomi.py`. Si le paramètre est faux, la
-   même page revient (dédoublonnée : ni boucle ni faux double paiement, 3 pages au
-   plus) et la recherche est tronquée : la ligne reste en attente (récapitulatif
-   « recherche incomplète »). Le filtre `startDate` rend ce cas rare.
-3. **Reprise et remboursement** : la reprise d'un paiement échoué dans la même
+2. **Reprise et remboursement** : la reprise d'un paiement échoué dans la même
    session (nouvelle transaction ? même session ?) et l'effet d'un remboursement
    sur la transaction (`status`, `refunded_amount`) restent à observer.
-4. **Emplacement exact des champs du webhook** dans `data` : où ajuster,
+3. **Emplacement exact des champs du webhook** dans `data` : où ajuster,
    `extraire_identifiants` dans `saas/lomi.py`.
+
+Confirmés depuis (27/10/2026, API réelle) et retirés de cette liste : format de
+`startDate`, paramètre `cursor`, ordre de la liste (voir « Liste » ci-dessus).
+
+À faire (différé) : l'ordre des verrous de `health.enforce_subscriptions` et de
+`relance` (établissement, puis paiement ?) n'est pas aligné sur celui des
+activations (ligne de paiement, puis établissement) ; PostgreSQL détecterait un
+interblocage et annulerait l'un des deux (aucun mauvais résultat), à aligner.
 
 Une fois la vraie réponse vue, consigner le format constaté, ajouter un test avec
 la réponse réelle (sans clé ni donnée personnelle), et remplacer le commentaire
@@ -264,7 +280,9 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 |---|---|
 | Paiement lomi non rapproché | Un succès (`PAYMENT_SUCCEEDED`) ne correspond à aucune ligne Wapy, même après relecture de sa transaction (la session lue est alors indiquée). Un identifiant manquant s'affiche « absent ». Chercher le paiement dans lomi ; si c'est un client, activer à la main. Un `PAYMENT_FAILED` non rapproché n'est que journalisé (INFO). |
 | Paiement à vérifier : session payée côté lomi mais transaction completed introuvable | lomi montre la session `completed` mais la transaction lue n'est pas `completed` (premier essai échoué, second invisible ou au webhook perdu), ou aucune n'est trouvée ; constaté sur deux lectures de suite, 30 min au moins après la première. Rien n'est activé, la ligne n'est jamais fermée ni expirée. Une alerte par ligne et par jour. Vérifier dans lomi, activer ou rembourser à la main, puis clore la ligne (étape 9). |
-| Paiement lomi : recherche incomplète (récapitulatif) | Des lignes (60 min ou plus, ou session terminée) ont été relues sans transaction concluante, la liste n'ayant été lue qu'en partie (3 pages). Nombre et 10 numéros au plus ; un récapitulatif par jour. Ni fermées ni expirées (sauf la règle ci-dessous). Si cela dure : point 2 des points non confirmés (`cursor`, ordre). |
+| Paiement lomi : recherche incomplète (récapitulatif) | Des lignes (60 min ou plus, ou session terminée) ont été relues sans transaction concluante, la liste n'ayant été lue qu'en partie (3 pages). Nombre et 10 numéros au plus ; un récapitulatif par jour. Ni fermées ni expirées (sauf la règle ci-dessous). Une ligne de 24 h ou plus tronquée après le récapitulatif du jour a l'alerte « en attente depuis plus de 24 h ». Si cela dure : la ligne est plus ancienne qu'environ 150 paiements (voir « Recherche tronquée »). |
+| Paiement à vérifier : session terminée chez lomi, transaction en cours | Session expirée, échouée ou annulée, mais transaction `held` ou `pending` : la ligne n'est pas fermée. Une alerte par ligne et par jour. Vérifier dans lomi : activer si le paiement aboutit, sinon rembourser ou clore la ligne (étape 9). |
+| Facturation lomi : limite de débit lomi persistante | lomi répond 429 depuis 1 h au moins (ou 15 cycles de suite) : lectures suspendues, N paiements non relus. Une alerte par jour. Chercher qui consomme la clé (voir « Dépannage »). |
 | Paiement lomi : ligne(s) expirée(s), session lomi terminée | Recherche tronquée, mais lomi dit la session expirée, échouée ou annulée depuis plus de 24 h : la ligne est expirée (une alerte par cycle qui en expire). Rien n'a été activé. Si un client a malgré tout payé, vérifier dans lomi et activer à la main. |
 | Rattrapage lomi saturé | Plus de lignes à relire qu'un cycle n'en sert (20 par cycle, budget de 30 s, ou plus de 2000 en attente). Toutes restent relues, les jamais relues d'abord, mais plus lentement. Une alerte par jour : chercher pourquoi tant de paiements restent en attente. |
 | Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable, y compris la relecture de la transaction qui sert à retrouver la ligne). Le client a peut-être payé. Une alerte par paiement (ou par transaction) et par jour. Vérifier dans lomi. |
@@ -290,19 +308,23 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 - Seule la transaction décide. Une ligne sans transaction connue est relue par sa
   session (existence, référence) puis par la liste filtrée des transactions
   (d'ordinaire 2 appels à lomi ; 7 au plus avec la seconde liste). Une session
-  seule ne ferme jamais une ligne, sauf une session expirée sans aucune
-  transaction trouvée (liste lue jusqu'au bout), au-delà de 2 h ; elle n'active
-  jamais. Une session payée (`completed`) ne laisse jamais fermer ni expirer la
+  seule ne ferme jamais une ligne, sauf une session expirée sans transaction
+  (ni `completed`, ni `held`, ni `pending` : seconde liste lue, liste lue jusqu'au
+  bout), au-delà de 2 h ; elle n'active jamais. Une session payée (`completed`) ne laisse jamais fermer ni expirer la
   ligne. Une recherche tronquée ne ferme ni n'expire une ligne, sauf session
   terminée depuis plus de 24 h.
 - Rotation : toutes les lignes en attente (jusqu'à 2000) sont candidates ; les
   jamais relues passent d'abord, puis les plus anciennement relues ; 20 par cycle,
   dont 5 réservées aux lignes de 24 h ou plus.
 - Limite de débit lomi (429) : le cycle s'arrête et reprend après le délai donné
-  par lomi (`Retry-After`, 300 s au plus) ; journal WARNING, sans alerte.
+  par lomi (`Retry-After`, 300 s au plus) ; journal WARNING ; jamais compté par
+  ligne. Suspension d'une heure ou plus (ou 15 cycles de suite) : alerte « limite de
+  débit lomi persistante », une par jour ; un cycle sans 429 remet le compte à zéro.
 - Deux paiements différents du même établissement activés en même temps : la
-  ligne de l'établissement est verrouillée (`FOR UPDATE`, après celle du
-  paiement) et l'abonnement relu, aucun droit payé n'est perdu.
+  ligne de l'établissement est verrouillée (`FOR NO KEY UPDATE`, après celle du
+  paiement) et l'abonnement relu, aucun droit payé n'est perdu. Webhook GeniusPay :
+  la ligne de paiement est verrouillée et relue avant d'appliquer (une livraison en
+  double qui chevauche la première répond `already-processed`).
 - Une ligne sans identifiant lomi (création jamais aboutie) expire à 24 h, sans
   relecture.
 - Au-delà de 24 h, une transaction encore `pending` expire la ligne. Un paiement
@@ -324,8 +346,11 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
   attente au retour du service.
 - **429 « limite de débit lomi »** : 6000 requêtes par 15 min par clé et par point
   d'accès, 120 créations de paiement par minute. Le rattrapage attend le délai
-  demandé ; si cela se répète, chercher qui consomme la clé (autre script, boucle).
-- **Recherches incomplètes répétées** : voir le point 2 des points non confirmés.
+  demandé ; au-delà d'une heure, alerte « limite de débit lomi persistante ». Chercher
+  qui consomme la clé (autre script, boucle).
+- **Recherches incomplètes répétées** : lignes plus anciennes qu'environ 150 paiements
+  `completed` (voir « Recherche tronquée ») ; les clore à la main si lomi les montre
+  sans paiement.
 
 ## Tests de concurrence PostgreSQL
 
