@@ -69,8 +69,9 @@ _SESSIONS_PAYEES_VUES: dict = {}
 # Récapitulatifs du rattrapage (recherches incomplètes, saturation) : motif -> jour du dernier.
 _RECAPITULATIFS: dict = {}
 # Constats d'un cycle de rattrapage, remis à zéro au début de chaque cycle
-# (`lectures_ok` : relectures lomi abouties, sans 429).
-_CYCLE: dict = {"tronquees": [], "expirees": [], "lectures_ok": 0}
+# (`lectures_ok` : lignes dont la relecture lomi a abouti, sans 429 ; `ligne_429` :
+# la ligne qui a reçu un 429 et interrompu le cycle).
+_CYCLE: dict = {"tronquees": [], "expirees": [], "lectures_ok": set(), "ligne_429": None}
 # Limite de débit lomi (429) : {"jusqu_a": instant avant lequel rien n'est relu,
 # "depuis": premier cycle interrompu, "cycles": cycles interrompus de suite,
 # "alerte": jour de la dernière alerte « persistante »}.
@@ -910,7 +911,7 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
         avec_echecs = (payment.created_at is not None
                        and now - payment.created_at > RATTRAPAGE_SESSION_EXPIREE)
         lecture = lire(session_id=sess, tx_id=tx, depuis=payment.created_at, avec_echecs=avec_echecs)
-    _CYCLE["lectures_ok"] = _CYCLE.get("lectures_ok", 0) + 1  # lomi a répondu (pas de 429)
+    _CYCLE["lectures_ok"].add(ident)  # lomi a répondu pour cette ligne (pas de 429)
     lecture = lecture if isinstance(lecture, dict) else {}
     payment = s.get(models.Payment, ident)
     if payment is None or payment.status != "pending":
@@ -1040,8 +1041,9 @@ def _rattraper_un(session_factory, candidat, now, lire) -> "str | None":
             logger.info("Paiement %s expiré par le rattrapage : plus de 24 h sans paiement chez lomi", ident)
             cle = "fermes"
         elif cle == "expire_session_finie":
-            logger.info("Paiement %s expiré par le rattrapage : session lomi terminée depuis plus de 24 h "
-                        "(recherche tronquée)", ident)
+            logger.info("Paiement %s expiré par le rattrapage : session lomi terminée, ligne de plus de "
+                        "24 h sans transaction completed (recherche tronquée ou transaction restée en "
+                        "attente)", ident)
             _CYCLE["expirees"].append(ident)  # alerte regroupée, après ce commit
             cle = "fermes"
     except lomi.LomiLimiteError as e:
@@ -1097,12 +1099,19 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
         # Confirmé par le support lomi : au-delà des limites, 429 et Retry-After ; rien
         # n'est relu avant la fin du délai demandé.
         logger.info("Rattrapage lomi : limite de débit, reprise après %s", pause.isoformat(timespec="seconds"))
-        _cycle_limite(session_factory, now)  # cycle sauté : la suspension continue
+        # Cycle sauté : l'épisode continue, sauf si aucune de ses lignes n'attend plus.
+        en_attente = (_lignes_en_attente(session_factory, _LIMITE_DEBIT["lignes"])
+                      if _LIMITE_DEBIT.get("lignes") else None)
+        if en_attente is not None and not en_attente:  # base injoignable (None) : rien ne change
+            _fin_limite()
+        else:
+            _cycle_limite(session_factory, now)
         return bilan
     horloge = horloge or time.monotonic
     debut = horloge()
     choix, eligibles, total = [], 0, 0
-    _CYCLE["tronquees"], _CYCLE["expirees"], _CYCLE["lectures_ok"] = [], [], 0
+    _CYCLE["tronquees"], _CYCLE["expirees"], _CYCLE["lectures_ok"], _CYCLE["ligne_429"] = [], [], set(), None
+    candidats = None
     try:
         _autres_environnements(session_factory)
     except Exception as e:
@@ -1129,21 +1138,13 @@ def rattraper(session_factory, now: "datetime | None" = None, limite: int = 20,
         if cle == "limite":
             bilan["erreurs"] += 1
             limite_atteinte = True
+            _CYCLE["ligne_429"] = candidat[0]
             logger.warning("Rattrapage lomi : limite de débit atteinte, %d paiement(s) reporté(s) "
                            "après le délai demandé par lomi", len(choix) - rang - 1)
             break
         if cle:
             bilan[cle] += 1
-    if limite_atteinte:
-        _cycle_limite(session_factory, now)
-    elif _CYCLE["lectures_ok"]:
-        # Au moins une lecture a abouti sans 429 : lomi répond, la suspension est finie.
-        _LIMITE_DEBIT.pop("depuis", None)
-        _LIMITE_DEBIT.pop("cycles", None)
-    elif "depuis" in _LIMITE_DEBIT:
-        # Rien de dû ce cycle-ci (la ligne du 429 attend son délai) : aucune preuve que
-        # lomi répond, l'état reste tel quel ; seule la durée est réévaluée.
-        _cycle_limite(session_factory, now, compter=False)
+    _suivre_limite(session_factory, now, candidats if candidats is not None else None)
     _recapituler(now, max(limite, 0), eligibles, total, budget_atteint)
     if bilan["actives"] or bilan["fermes"]:
         logger.info("Rattrapage lomi : %s", bilan)
@@ -1154,12 +1155,66 @@ RATTRAPAGE_LIMITE_DUREE = timedelta(hours=1)  # suspension par 429 : alerte au-d
 RATTRAPAGE_LIMITE_CYCLES = 15                 # ... ou après tant de cycles interrompus de suite
 
 
+def _fin_limite() -> None:
+    """Fin de l'épisode de 429 : date du premier, cycles, lignes. Le jour de la dernière
+    alerte est gardé (une alerte par jour au plus, épisodes compris) ; la pause demandée
+    par lomi (`jusqu_a`) aussi."""
+    for cle in ("depuis", "cycles", "lignes"):
+        _LIMITE_DEBIT.pop(cle, None)
+
+
+def _lignes_en_attente(session_factory, ids) -> "set | None":
+    """Parmi `ids`, les lignes lomi encore `pending` ; None si la base ne répond pas."""
+    if not ids:
+        return set()
+    P = models.Payment
+    try:
+        s = session_factory()
+        try:
+            return {r[0] for r in s.query(P.id).filter(P.id.in_(list(ids)), P.provider == "lomi",
+                                                         P.status == "pending").all()}
+        finally:
+            _fermer(s)
+    except Exception as e:
+        logger.error("Rattrapage lomi : lecture des lignes du 429 impossible (%s)", type(e).__name__)
+        return None
+
+
+def _suivre_limite(session_factory, now, candidats) -> None:
+    """Épisode de 429, en fin de cycle. Il est lié aux lignes qui ont reçu un 429
+    (`_LIMITE_DEBIT["lignes"]`) et finit quand l'une d'elles se relit sans 429, ou quand
+    aucune n'est plus une ligne lomi en attente (close par le webhook, expirée...). Une
+    lecture réussie d'une AUTRE ligne n'y met pas fin (les limites de lomi valent par
+    point d'accès). Un nouveau 429 ajoute sa ligne. Une erreur autre qu'un 429 ne
+    compte pas. Ne lève jamais."""
+    try:
+        lignes = set(_LIMITE_DEBIT.get("lignes", ()))
+        if lignes and lignes & _CYCLE["lectures_ok"]:
+            _fin_limite()  # une ligne du 429 répond de nouveau
+            lignes = set()
+        nouvelle = _CYCLE["ligne_429"]
+        if nouvelle is not None:
+            lignes.add(nouvelle)
+            _LIMITE_DEBIT["lignes"] = lignes
+        if not lignes:
+            _fin_limite()
+            return
+        if candidats is not None and not lignes & {c[0] for c in candidats}:
+            _fin_limite()  # plus aucune ligne de l'épisode en attente : rien n'est suspendu
+            return
+        # Interrompu par un 429 : un cycle de plus ; sinon (rien de dû, ou seulement
+        # d'autres lignes relues) : la durée seule est réévaluée.
+        _cycle_limite(session_factory, now, compter=nouvelle is not None)
+    except Exception as e:
+        logger.error("Rattrapage lomi : suivi de la limite de débit impossible (%s)", type(e).__name__)
+
+
 def _cycle_limite(session_factory, now, compter: bool = True) -> None:
     """Un cycle de plus interrompu (ou sauté) par la limite de débit lomi (`compter`),
-    ou un cycle sans rien de dû pendant la suspension (durée seulement réévaluée).
-    Les 429 ne comptent jamais par ligne ; une suspension longue (1 h d'horloge depuis
-    le premier 429, ou 15 cycles interrompus de suite) prévient l'opérateur, une fois
-    par jour. Seule une lecture réussie y met fin (`rattraper`). Ne lève jamais."""
+    ou un cycle sans 429 pendant l'épisode (durée seulement réévaluée). Les 429 ne
+    comptent jamais par ligne ; une suspension longue (1 h d'horloge depuis le premier
+    429, ou 15 cycles interrompus de suite) prévient l'opérateur, une fois par jour.
+    La fin de l'épisode est décidée par `_suivre_limite`. Ne lève jamais."""
     try:
         depuis = _LIMITE_DEBIT.setdefault("depuis", now)
         if compter:
@@ -1170,6 +1225,8 @@ def _cycle_limite(session_factory, now, compter: bool = True) -> None:
             return
         _LIMITE_DEBIT["alerte"] = now.date()
         P = models.Payment
+        touchees = _lignes_en_attente(session_factory, _LIMITE_DEBIT.get("lignes", ()))
+        n_touchees = "?" if touchees is None else len(touchees)
         n = "?"
         try:
             s = session_factory()
@@ -1186,8 +1243,9 @@ def _cycle_limite(session_factory, now, compter: bool = True) -> None:
         logger.error("Rattrapage lomi : limite de débit lomi persistante depuis %s (%d cycle(s))",
                      quand, _LIMITE_DEBIT.get("cycles", 0))
         alerter("⚠️ <b>Facturation lomi : limite de débit lomi persistante</b>\n"
-                f"Lectures suspendues depuis {quand} (UTC), {n} paiement(s) lomi en "
-                "attente non relus (lomi répond 429). Les webhooks répondent 500 et seront rejoués. "
+                f"Lectures suspendues depuis {quand} (UTC) : {n_touchees} paiement(s) en attente "
+                f"reçoivent un 429 à chaque relecture ({n} paiement(s) lomi en attente au total). "
+                "Les webhooks répondent 500 et seront rejoués. "
                 "Chercher qui consomme la clé lomi (autre script, boucle) ; voir « Dépannage ».")
     except Exception as e:
         logger.error("Rattrapage lomi : suivi de la limite de débit impossible (%s)", type(e).__name__)

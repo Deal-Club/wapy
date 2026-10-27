@@ -1771,14 +1771,17 @@ def test_r4_limite_de_debit_persistante_une_alerte_par_jour(sf, alertes):
     assert "00:30" in persistantes[0] and "3 paiement(s)" in persistantes[0]
     assert not [a for a in alertes if IMPOSSIBLE in a]  # jamais d'escalade par ligne
     assert paiement._ERREURS_CONSECUTIVES == {}
-    # Un cycle sans 429 remet le compte à zéro : un nouvel épisode recommence de zéro.
-    lire.reponse = {"statut": "pending"}
+    # 6e passe : une lecture réussie d'une ligne de l'épisode y met fin (les lignes restent
+    # en attente : statut illisible) ; un nouveau 429 ouvre un nouvel épisode, parti de zéro.
+    lire.reponse = {"statut": "inconnu"}
     paiement.rattraper(sf, now=debut + timedelta(hours=48), lecteur=lire)
+    assert all(_en_base(sf, p)[0] == "pending" for p in lignes)
+    assert not {"depuis", "cycles", "lignes"} & set(paiement._LIMITE_DEBIT)
     lire.reponse = lomi.LomiLimiteError(60)
     paiement.rattraper(sf, now=debut + timedelta(hours=49), lecteur=lire)
-    paiement.rattraper(sf, now=debut + timedelta(hours=49, minutes=30), lecteur=lire)
-    assert len([a for a in alertes if "limite de débit lomi persistante" in a]) == 2
-    assert all(_en_base(sf, p)[0] in ("pending", "expired") for p in lignes)
+    assert paiement._LIMITE_DEBIT["depuis"] == debut + timedelta(hours=49)
+    assert paiement._LIMITE_DEBIT["cycles"] == 1
+    assert len([a for a in alertes if "limite de débit lomi persistante" in a]) == 2  # pas encore une heure
 
 
 def test_r4_limite_de_debit_quinze_cycles_de_suite_alerte(sf, alertes):
@@ -1939,3 +1942,96 @@ def test_r5_expiration_a_24h_session_ouverte_reste_un_simple_journal(sf, monkeyp
     _lomi_reel(monkeypatch, {None: reel.liste([reel.transaction(status="pending")])}, session=_session("open"))
     assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, fermes=1)
     assert _en_base(sf, p)[0] == "expired" and alertes == []
+
+
+
+# --- Revue, 6e passe : un épisode de 429 est lié aux lignes qui l'ont reçu ---------------------
+
+def test_r6_429_passager_puis_ligne_close_ailleurs_aucune_alerte(sf, alertes):
+    """Reproduction du relecteur : un seul 429 sur une ligne de 3 h, lomi se rétablit, le
+    webhook rejoué clôt la ligne avant toute nouvelle relecture : plus rien n'est à relire,
+    l'épisode est clos ; aucune alerte à +1 h ni les jours suivants."""
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=3))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert paiement._LIMITE_DEBIT["lignes"] == {p.id}
+    v = sf()
+    v.get(models.Payment, p.id).status = "completed"  # webhook rejoué entre-temps
+    v.commit()
+    v.close()
+    _cadence(sf, lire, MAINTENANT + timedelta(minutes=2), 3 * 60)
+    _cadence(sf, lire, MAINTENANT + timedelta(days=1), 10)
+    _cadence(sf, lire, MAINTENANT + timedelta(days=2), 10)
+    assert not [a for a in alertes if PERSISTANTE in a]
+    assert not {"depuis", "cycles", "lignes"} & set(paiement._LIMITE_DEBIT)
+    assert len(lire.appels) == 1
+
+
+def test_r6_429_passager_il_ne_reste_qu_une_ligne_sans_identifiant(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=3))
+    _paiement(s, t, age=timedelta(hours=3), session_id=None)  # jamais relue (aucun identifiant)
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    v = sf()
+    v.get(models.Payment, p.id).status = "completed"
+    v.commit()
+    v.close()
+    _cadence(sf, lire, MAINTENANT + timedelta(minutes=2), 3 * 60)
+    _cadence(sf, lire, MAINTENANT + timedelta(days=1), 10)
+    assert not [a for a in alertes if PERSISTANTE in a]
+
+
+def test_r6_lectures_reussies_d_une_autre_ligne_ne_closent_pas_l_episode(sf, alertes):
+    """Écart par point d'accès : S (session + liste) reçoit un 429 à chaque essai, T
+    (transaction connue, GET /transactions/{id}) se lit bien à chaque cycle."""
+    s = sf()
+    t = _etablissement(s)
+    ligne_s = _paiement(s, t, age=timedelta(hours=3))
+    ligne_t = _paiement(s, t, age=timedelta(minutes=10), tx_id="tx_connu")
+
+    def lomi_par_point_d_acces(session_id, tx_id):
+        return {"statut": "pending"} if tx_id else lomi.LomiLimiteError(60)
+
+    lire = _Lecteur(lomi_par_point_d_acces)
+    premiere = _premiere_alerte(sf, lire, alertes, MAINTENANT, 3 * 60)
+    assert premiere is not None and timedelta(hours=1) <= premiere - MAINTENANT < timedelta(hours=1, minutes=8)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1  # une par jour
+    assert "1 paiement(s)" in [a for a in alertes if PERSISTANTE in a][0]  # seulement S, encore en attente
+    assert any(a["tx_id"] == "tx_connu" for a in lire.appels)  # T a bien été relue
+    assert paiement._LIMITE_DEBIT["lignes"] == {ligne_s.id}
+    assert all(_en_base(sf, x)[0] == "pending" for x in (ligne_s, ligne_t))
+
+
+def test_r6_lecture_reussie_de_la_ligne_du_429_clot_l_episode(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=3))
+    lire = _Lecteur(lomi.LomiLimiteError(60))
+    _cadence(sf, lire, MAINTENANT, 70)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1
+    lire.reponse = {"statut": "pending"}
+    _cadence(sf, lire, MAINTENANT + timedelta(minutes=72), 6)  # la ligne redevient lisible
+    assert not {"depuis", "cycles", "lignes"} & set(paiement._LIMITE_DEBIT)
+    # Nouvel épisode le même jour : pas de seconde alerte ce jour-là ; le lendemain, une seule.
+    lire.reponse = lomi.LomiLimiteError(60)
+    _cadence(sf, lire, MAINTENANT + timedelta(minutes=80), 120)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 1
+    _cadence(sf, lire, MAINTENANT.replace(hour=0, minute=0) + timedelta(days=1), 30)
+    assert len([a for a in alertes if PERSISTANTE in a]) == 2
+    assert _en_base(sf, p)[0] == "pending"
+
+
+def test_r6_un_echec_autre_qu_un_429_n_ajoute_pas_la_ligne(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    a = _paiement(s, t, age=timedelta(minutes=10))
+    b = _paiement(s, t, age=timedelta(minutes=12))
+    lire = _Lecteur(lambda session_id, tx_id: lomi.LomiLimiteError(60) if session_id == a.provider_session_id
+                    else lomi.LomiError("lomi a répondu HTTP 503"))
+    for m in (0, 2, 4):
+        paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=m), lecteur=lire)
+    assert paiement._LIMITE_DEBIT["lignes"] == {a.id} and b.id not in paiement._LIMITE_DEBIT["lignes"]
