@@ -251,3 +251,44 @@ la réponse réelle (sans clé ni donnée personnelle), et remplacer le commenta
 - Re-juger une ligne `anomalie` après correction d'un format dans le code :
   `UPDATE payments SET status='pending' WHERE id=...;` puis le rattrapage la relit.
 - Les journaux de l'API ne contiennent ni clé ni corps de webhook.
+
+## Tests de concurrence PostgreSQL
+
+`tests/saas/test_paiement_postgres.py` rejoue sur un vrai PostgreSQL ce que la suite
+ordinaire (SQLite) ne fait qu'émuler : `FOR UPDATE SKIP LOCKED` dans
+`paiement._verrouiller`, webhook et rattrapage en même temps sur la même ligne,
+conflit d'unicité sur `webhook_events`, contraintes uniques de `payments`, et les
+migrations Alembic depuis une base vide comme depuis l'ancienne production. Sans
+`WAPY_TEST_PG_URL`, tous ces tests sont ignorés (la suite normale ne change pas).
+
+Chaque test crée son propre schéma jetable dans la base indiquée (`search_path`
+limité à lui), puis le supprime : il faut le droit `CREATE` sur la base, et rien
+d'autre n'y est touché. Ne jamais viser la base de production : utiliser un
+PostgreSQL jetable.
+
+Sur le VPS, sans toucher aux conteneurs de production (PostgreSQL 16 jetable, sur un
+réseau Docker interne, tests dans un conteneur jetable de l'image `deploy-api`, qui
+contient déjà pytest) :
+
+```bash
+# Copie du dépôt (sans web, docs, secrets) dans /tmp/zz-pgtest-wapy.XXXX, puis :
+PW=$(openssl rand -hex 18)
+docker network create --internal zz-pgtest-wapy-net
+docker run -d --name zz-pgtest-wapy --network zz-pgtest-wapy-net \
+  -e POSTGRES_PASSWORD=$PW -e POSTGRES_DB=pgtest --tmpfs /var/lib/postgresql/data postgres:16
+docker run --rm --network zz-pgtest-wapy-net -v /tmp/zz-pgtest-wapy.XXXX:/work:ro -w /work \
+  -e WAPY_TEST_PG_URL=postgresql://postgres:$PW@zz-pgtest-wapy:5432/pgtest \
+  -e JWT_SECRET=$(openssl rand -hex 24) -e MEDIA_DIR=/tmp/media -e PYTHONDONTWRITEBYTECODE=1 \
+  --entrypoint python deploy-api -m pytest tests/saas/test_paiement_postgres.py \
+  -q -s -p no:warnings -p no:cacheprovider
+# Nettoyage, toujours :
+docker rm -f zz-pgtest-wapy; docker network rm zz-pgtest-wapy-net; rm -rf /tmp/zz-pgtest-wapy.XXXX
+docker ps -a | grep zz-pgtest   # doit être vide
+```
+
+Les lignes `[pg]` de la sortie (`-s`) résument chaque course (qui a activé, codes
+du webhook, issues). Chaque course est rejouée 20 fois sur des lignes neuves ;
+`-e WAPY_TEST_PG_TOURS=200` en rejoue davantage. Résultat du 27/10/2026 (PostgreSQL 16.15) : 13 tests passent,
+2 sont `xfail` : deux paiements DIFFÉRENTS du même établissement activés en même
+temps perdent une mise à jour de l'abonnement (option ou période), voir la raison
+du `xfail` dans le fichier de test.
