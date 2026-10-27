@@ -135,9 +135,11 @@ def test_cle_de_test_refusee_en_live(monkeypatch):
 
 
 def test_live_sans_base_refuse(monkeypatch):
+    # Confirmé par le support lomi (27/10/2026) : sans LOMI_API_BASE, le live vise
+    # https://api.lomi.africa (auparavant : refusé faute d'adresse).
     monkeypatch.setenv("LOMI_ENV", "live")
     monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
-    assert lomi.configure() is False
+    assert lomi.configure() is True and lomi.base_url() == "https://api.lomi.africa"
     monkeypatch.setenv("LOMI_API_BASE", "https://api.example")
     assert lomi.configure() is True
     assert lomi.base_url() == "https://api.example"
@@ -351,7 +353,8 @@ def test_espaces_retires_et_vide_equivaut_absent(monkeypatch):
     monkeypatch.setenv("LOMI_ENV", "live")
     monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
     monkeypatch.setenv("LOMI_API_BASE", "   ")
-    assert lomi.configure() is False
+    assert lomi.configure() is True  # blanc = absent : adresse live par défaut (support lomi)
+    assert lomi.base_url() == "https://api.lomi.africa"
     monkeypatch.setenv("LOMI_API_BASE", " https://api.example/ ")
     assert lomi.base_url() == "https://api.example"
 
@@ -470,7 +473,10 @@ def test_verifie_session_sans_transaction_jamais_completed(monkeypatch, statut_s
     appels = _routeur_reel(monkeypatch, {"/checkout-sessions/cs_1": session},
                            pages={None: {"object": "list", "data": [], "has_more": False}})
     r = lomi.lire_paiement_verifie(session_id="cs_1")
-    assert appels == ["/checkout-sessions/cs_1", ("liste", None)]
+    # Support lomi : la liste demande d'abord les paiements completed ; une session
+    # échouée ou annulée appelle une seconde liste, sans filtre de statut.
+    assert appels == ["/checkout-sessions/cs_1", ("liste", None)] + (
+        [("liste", None)] if statut_session == "failed" else [])
     assert r["statut"] == "inconnu" and r["statut_session"] == attendu and r["source"] == "session"
     # Rien n'est repris de la session : ni montant, ni référence, ni identifiant.
     assert (r["montant"], r["montant_brut"], r["devise"], r["ref"], r["tx_id"], r["session_id"]) == (
@@ -831,3 +837,236 @@ def test_r2_lecture_par_identifiant_seulement_un_paiement(monkeypatch, genre, st
     assert r["statut"] == statut
     if statut == "inconnu":  # jamais une transaction à noter ni une session pour rapprocher
         assert (r["tx_id"], r["session_id"], r["montant"]) == ("", "", 0)
+
+
+# --- Revue, 3e passe ------------------------------------------------------------------
+
+from datetime import datetime as _dt  # noqa: E402
+
+
+@pytest.mark.parametrize("premier, second, attendu", [
+    (0, 500, 500), (500, 0, 500), (100, 500, 500),
+    (0, "abc", None), ("abc", 0, None),          # illisible : le plus restrictif
+])
+def test_r3_meme_transaction_deux_fois_au_meme_rang_garde_la_copie_la_plus_restrictive(
+        monkeypatch, premier, second, attendu):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([reel.transaction(refunded_amount=premier)], has_more=True, next_cursor="c1"),
+                         "c1": reel.liste([reel.transaction(refunded_amount=second)])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"], r["ambigu"]) == ("completed", reel.TX_ID, False)
+    assert r["montant_rembourse"] == attendu
+
+
+def test_r3_entree_completed_sans_identifiant_a_cote_d_un_echec(monkeypatch):
+    sans_id = reel.transaction()
+    del sans_id["transaction_id"]
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([sans_id, reel.transaction(transaction_id="tx_echec", status="failed")])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    # L'entrée sans identifiant n'est jamais choisie, mais elle est signalée : un échec ne fermera rien.
+    assert (r["statut"], r["tx_id"], r["completed_sans_id"]) == ("failed", "tx_echec", True)
+
+
+def test_r3_pas_d_entree_completed_sans_identifiant_par_defaut(monkeypatch):
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([reel.transaction(status="failed")])})
+    assert lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)["completed_sans_id"] is False
+
+
+DEPUIS = _dt(2026, 10, 27, 9, 0, 0)  # création de la ligne (UTC, sans fuseau, comme en base)
+
+
+@pytest.mark.parametrize("cree, arret", [
+    ("2026-10-27T06:00:00+00:00", True),     # plus ancienne que la ligne (marge comprise) : on s'arrête
+    ("2026-10-27T05:59:59Z", True),
+    ("2026-10-27T08:30:00+00:00", False),    # dans la marge (horloges) : on continue
+    ("2026-10-27T09:30:00+00:00", False),    # plus récente : on continue
+    (None, False), ("pas une date", False), (12345, False),  # absente ou illisible : on continue
+])
+def test_r3_pagination_arretee_des_qu_une_entree_precede_la_ligne(monkeypatch, cree, arret):
+    entree = reel.transaction(transaction_id="tx_vieux", session="cs_vieux")
+    if cree is not None:
+        entree["created_at"] = cree
+    appels = _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                           pages={None: reel.liste([entree], has_more=True, next_cursor="c1"),
+                                  "c1": reel.liste([reel.TRANSACTION])})
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=DEPUIS)
+    if arret:
+        # Les pages suivantes sont plus anciennes encore : la recherche est complète, pas tronquée.
+        assert appels == [f"/checkout-sessions/{reel.SESSION_ID}", ("liste", None)]
+        assert (r["statut"], r["source"], r["tronquee"]) == ("inconnu", "session", False)
+    else:
+        assert appels[-1] == ("liste", "c1") and r["statut"] == "completed"
+
+
+def test_r3_sans_date_de_ligne_la_pagination_continue(monkeypatch):
+    entree = reel.transaction(transaction_id="tx_vieux", session="cs_vieux", created_at="2020-01-01T00:00:00Z")
+    _routeur_reel(monkeypatch, {f"/checkout-sessions/{reel.SESSION_ID}": reel.SESSION},
+                  pages={None: reel.liste([entree], has_more=True, next_cursor="c1"), "c1": reel.liste([reel.TRANSACTION])})
+    assert lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)["statut"] == "completed"
+
+
+# --- Confirmé par le support lomi (27/10/2026) -------------------------------------------
+
+def _routeur_filtres(monkeypatch, session, repondre):
+    """Faux GET : la session, puis `repondre(params)` pour GET /transactions. Note les params."""
+    vus = []
+
+    def get(url, params=None, **kw):
+        chemin = url[len(SANDBOX):]
+        if chemin.startswith("/checkout-sessions/"):
+            vus.append(("session", None))
+            return Rep(reel.copie(session))
+        assert chemin == "/transactions"
+        vus.append(("liste", dict(params or {})))
+        return Rep(repondre(dict(params or {})))
+
+    monkeypatch.setattr(requests, "get", get)
+    return vus
+
+
+def _filtrees(txs):
+    """lomi qui applique vraiment les filtres `status` et `type`."""
+    def repondre(params):
+        garde = [t for t in txs if ("status" not in params or t["status"] == params["status"])
+                 and ("type" not in params or t["transaction_type"] == params["type"])]
+        return reel.liste(garde)
+    return repondre
+
+
+def test_support_la_liste_demande_les_paiements_completed_depuis_la_ligne(monkeypatch):
+    vus = _routeur_filtres(monkeypatch, reel.SESSION, _filtrees([reel.TRANSACTION]))
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=_dt(2026, 10, 27, 9, 1, 0))
+    assert r["statut"] == "completed" and r["tx_id"] == reel.TX_ID
+    assert vus == [("session", None), ("liste", {"limit": 50, "status": "completed", "type": "payment",
+                                                 "startDate": "2026-10-27T08:56:00Z"})]
+
+
+def test_support_sans_date_de_ligne_pas_de_startdate(monkeypatch):
+    vus = _routeur_filtres(monkeypatch, reel.SESSION, _filtrees([reel.TRANSACTION]))
+    lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert vus[1] == ("liste", {"limit": 50, "status": "completed", "type": "payment"})
+
+
+@pytest.mark.parametrize("filtre_ignore", [False, True])
+def test_support_filtres_jamais_crus_sur_parole(monkeypatch, filtre_ignore):
+    # lomi applique ou ignore les filtres : statut, type et session sont revérifiés ici.
+    txs = [reel.transaction(transaction_id="tx_r", transaction_type="refund"),
+           reel.transaction(transaction_id="tx_s", session="cs_autre"),
+           reel.transaction(transaction_id="tx_f", status="failed"),
+           reel.TRANSACTION]
+    repondre = (lambda params: reel.liste(txs)) if filtre_ignore else _filtrees(txs)
+    _routeur_filtres(monkeypatch, reel.SESSION, repondre)
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["tx_id"], r["ambigu"]) == ("completed", reel.TX_ID, False)
+
+
+@pytest.mark.parametrize("statut_session, avec_echecs, deuxieme", [
+    ("failed", False, True),       # session échouée/annulée : l'échec lu ferme la ligne (I3)
+    ("open", True, True),          # ligne de 24 h ou plus : pending/failed comptent
+    ("open", False, False),        # ligne récente, session ouverte : rien de plus à apprendre
+    ("completed", True, False),    # session payée : jamais fermée, inutile
+    ("expired", True, False),      # session expirée : la règle des 2 h suffit
+])
+def test_support_seconde_requete_sans_statut_seulement_si_utile(monkeypatch, statut_session, avec_echecs, deuxieme):
+    echec = reel.transaction(transaction_id="tx_f", status="failed")
+    vus = _routeur_filtres(monkeypatch, dict(reel.copie(reel.SESSION), status=statut_session), _filtrees([echec]))
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, depuis=_dt(2026, 10, 27, 9, 1, 0),
+                                   avec_echecs=avec_echecs)
+    listes = [v[1] for v in vus if v[0] == "liste"]
+    if deuxieme:
+        assert listes == [{"limit": 50, "status": "completed", "type": "payment", "startDate": "2026-10-27T08:56:00Z"},
+                          {"limit": 50, "type": "payment", "startDate": "2026-10-27T08:56:00Z"}]
+        assert (r["statut"], r["tx_id"], r["par_liste"]) == ("failed", "tx_f", True)
+    else:
+        assert len(listes) == 1
+        assert r["statut"] == "inconnu" and r["tx_id"] == ""
+
+
+def test_support_pas_de_seconde_requete_quand_un_completed_est_trouve(monkeypatch):
+    vus = _routeur_filtres(monkeypatch, dict(reel.copie(reel.SESSION), status="failed"), _filtrees([reel.TRANSACTION]))
+    assert lomi.lire_paiement_verifie(session_id=reel.SESSION_ID, avec_echecs=True)["statut"] == "completed"
+    assert len([v for v in vus if v[0] == "liste"]) == 1
+
+
+def test_support_curseur_faux_ne_boucle_ni_ne_compte_deux_fois(monkeypatch):
+    # Paramètre de page ignoré : la même page revient à chaque appel. Bornée à 3 pages,
+    # dédoublonnée : jamais « deux transactions completed ».
+    vus = _routeur_filtres(monkeypatch, reel.SESSION,
+                           lambda params: reel.liste([reel.TRANSACTION], has_more=True, next_cursor="c_" + str(len(vus))))
+    r = lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert (r["statut"], r["ambigu"], r["tx_id"]) == ("completed", False, reel.TX_ID)
+    assert len([v for v in vus if v[0] == "liste"]) == 3
+
+
+class RepEnTetes(Rep):
+    def __init__(self, data, status=200, headers=None):
+        super().__init__(data, status)
+        self.headers = headers or {}
+
+
+@pytest.mark.parametrize("entete, attendu", [("120", 120), ("9999", 300), (" 7 ", 7), ("0", 1), ("abc", 60),
+                                             (None, 60), ("-5", 60), ("Wed, 21 Oct 2026 07:28:00 GMT", 60)])
+def test_support_limite_de_debit_en_lecture(monkeypatch, entete, attendu):
+    en_tetes = {} if entete is None else {"Retry-After": entete}
+    monkeypatch.setattr(requests, "get", lambda url, **kw: RepEnTetes({}, 429, en_tetes))
+    with pytest.raises(lomi.LomiLimiteError) as e:
+        lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert isinstance(e.value, lomi.LomiError)
+    assert "limite de débit lomi (429)" in str(e.value) and e.value.retry_after == attendu
+    assert "lomi_sk_test_abc" not in str(e.value)
+
+
+def test_support_limite_de_debit_sur_la_liste_et_a_la_creation(monkeypatch):
+    def get(url, params=None, **kw):
+        if "/checkout-sessions/" in url:
+            return Rep(reel.copie(reel.SESSION))
+        return RepEnTetes({}, 429, {"Retry-After": "30"})
+
+    monkeypatch.setattr(requests, "get", get)
+    with pytest.raises(lomi.LomiLimiteError) as e:
+        lomi.lire_paiement_verifie(session_id=reel.SESSION_ID)
+    assert e.value.retry_after == 30
+    monkeypatch.setattr(requests, "post", lambda url, **kw: RepEnTetes({}, 429, {"retry-after": "45"}))
+    with pytest.raises(lomi.LomiLimiteError) as e:
+        lomi.create_checkout(9900, "t", "r", "https://ok", "https://ko")
+    assert e.value.retry_after == 45 and "limite de débit lomi (429)" in str(e.value)
+
+
+def test_support_autre_erreur_http_n_est_pas_une_limite(monkeypatch):
+    monkeypatch.setattr(requests, "get", lambda url, **kw: RepEnTetes({}, 503, {"Retry-After": "5"}))
+    with pytest.raises(lomi.LomiError) as e:
+        lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert not isinstance(e.value, lomi.LomiLimiteError)
+
+
+def test_support_adresse_live_par_defaut(monkeypatch):
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_abc")
+    monkeypatch.delenv("LOMI_API_BASE", raising=False)
+    assert lomi.configure() is True
+    assert lomi.base_url() == "https://api.lomi.africa"
+    monkeypatch.setenv("LOMI_API_BASE", "   ")
+    assert lomi.configure() is True and lomi.base_url() == "https://api.lomi.africa"
+    monkeypatch.setenv("LOMI_API_BASE", "https://autre.lomi.example/")
+    assert lomi.base_url() == "https://autre.lomi.example"
+
+
+@pytest.mark.parametrize("mode, cle, base, attendu", [
+    ("live", "lomi_sk_test_abc", "", False),               # clé de test en live : refusée
+    ("live", "lomi_sk_abc", "http://api.lomi.africa", False),  # https seulement
+    ("live", "sk_abc", "", False),                          # pas une clé lomi
+    ("sandbox", "lomi_sk_abc", "", False),                  # clé live en sandbox : refusée
+    ("sandbox", "lomi_sk_test_abc", "", True),
+])
+def test_support_la_cle_choisit_l_environnement(monkeypatch, mode, cle, base, attendu):
+    monkeypatch.setenv("LOMI_ENV", mode)
+    monkeypatch.setenv("LOMI_SECRET_KEY", cle)
+    monkeypatch.setenv("LOMI_API_BASE", base)
+    assert lomi.configure() is attendu
+
+
+def test_support_sandbox_garde_son_adresse(monkeypatch):
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.africa")
+    assert lomi.base_url() == "https://sandbox.api.lomi.africa"

@@ -1341,7 +1341,7 @@ def test_webhook_reel_transaction_devinee_jamais_relue_pour_retrouver_la_ligne(s
     assert len(alertes) == 1 and "non rapproché" in alertes[0]
 
 
-def test_webhook_reel_echec_signale_inchange(sf, client, lomi_get, alertes, journal):
+def test_webhook_reel_echec_seul_ni_relu_ni_alerte(sf, client, lomi_get, alertes, journal):
     # PAYMENT_FAILED : aucune relecture, 200 ; non rapproché, il n'est que journalisé
     # (revue, 2e passe : une alerte par tentative échouée n'était que du bruit).
     s = sf()
@@ -1441,6 +1441,32 @@ def test_r2_webhook_echec_non_rapproche_journalise_sans_alerte(sf, client, lomi_
     assert alertes == [] and lomi_lu.appels == []
     assert len([ligne for ligne in journal if ligne.startswith("INFO") and "non rapproché" in ligne]) == 3
     assert sf().query(models.WebhookEvent).count() == 0
+
+
+def test_r3_webhook_transaction_remboursee_en_partie_n_active_jamais(sf, client, lomi_get, alertes):
+    # Flux complet du webhook (format réel) : remboursement > 0 -> 500, rien d'activé, alerte explicite.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = reel.transaction(refunded_amount="458.98")
+    corps = _corps(_enveloppe_reelle())
+    for _ in range(2):
+        assert _poster(client, corps).status_code == 500  # lomi rejouera ; décision manuelle
+        _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "remboursée en partie" in alertes[0] and "décision manuelle" in alertes[0]
+
+
+@pytest.mark.parametrize("chemin", ["ligne_connue", "ligne_retrouvee_par_la_transaction"])
+def test_support_webhook_limite_de_debit_500_et_alerte(sf, client, lomi_lu, alertes, chemin):
+    # 429 (support lomi : 6000 lectures par 15 min) : comme toute LomiError, 500, rien de noté, alerte.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_lu.reponse = lomi.LomiLimiteError(30)
+    env = _enveloppe(ref=p.wapy_ref) if chemin == "ligne_connue" else _enveloppe_reelle()
+    assert _envoyer(client, env).status_code == 500
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non conclu" in alertes[0]
 
 
 def test_webhook_alerte_non_rapproche_dit_absent(sf, client, lomi_lu, alertes):

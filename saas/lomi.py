@@ -17,18 +17,61 @@ import hmac
 import math
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
 SANDBOX_BASE = "https://sandbox.api.lomi.africa"
+# Confirmé par le support lomi (27/10/2026) : adresse live, et préfixes des clés
+# secrètes (`lomi_sk_` en live, `lomi_sk_test_` en test). La CLÉ choisit
+# l'environnement : la même adresse avec une clé de test, c'est le test.
+LIVE_BASE = "https://api.lomi.africa"
+PREFIXE_CLE = "lomi_sk_"
 PREFIXE_CLE_TEST = "lomi_sk_test_"
 TIMEOUT_CREATION = (3, 10)
 TIMEOUT_LECTURE = (1, 2)
+# Confirmé par le support lomi : au-delà des limites (6000 requêtes / 15 min par clé et
+# par point d'accès ; 120 créations de paiement / min), HTTP 429 et `Retry-After`.
+RETRY_AFTER_DEFAUT = 60
+RETRY_AFTER_MAX = 300
 
 
 class LomiError(Exception):
     """Erreur lomi (réseau, HTTP ou forme inattendue). Jamais de clé dans le message."""
+
+
+class LomiLimiteError(LomiError):
+    """HTTP 429 : limite de débit lomi atteinte. `retry_after` : secondes à attendre
+    (en-tête `Retry-After`, lu prudemment : 1 à RETRY_AFTER_MAX, défaut RETRY_AFTER_DEFAUT)."""
+
+    def __init__(self, retry_after: int = RETRY_AFTER_DEFAUT):
+        self.retry_after = retry_after
+        super().__init__(f"limite de débit lomi (429), réessayer dans {retry_after} s")
+
+
+def _retry_after(reponse) -> int:
+    """Secondes de l'en-tête `Retry-After` (entier seulement ; une date ou une valeur
+    illisible donnent le défaut), bornées à [1, RETRY_AFTER_MAX]. Ne lève jamais."""
+    try:
+        en_tetes = getattr(reponse, "headers", None) or {}
+        brut = None
+        for cle, valeur in dict(en_tetes).items():
+            if isinstance(cle, str) and cle.lower() == "retry-after":
+                brut = valeur
+        brut = brut.strip() if isinstance(brut, str) else ""
+        if not brut.isascii() or not brut.isdigit():
+            return RETRY_AFTER_DEFAUT
+        return min(max(int(brut), 1), RETRY_AFTER_MAX)
+    except Exception:
+        return RETRY_AFTER_DEFAUT
+
+
+def _verifier_statut(reponse) -> None:
+    """LomiLimiteError sur 429, LomiError sur tout autre statut hors 2xx."""
+    if reponse.status_code == 429:
+        raise LomiLimiteError(_retry_after(reponse))
+    if not (200 <= reponse.status_code < 300):
+        raise LomiError(f"lomi a répondu HTTP {reponse.status_code}")
 
 
 _ID_SUR = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -86,13 +129,15 @@ def configure() -> bool:
     if mode == "sandbox":
         return est_test
     if mode == "live":
-        return (not est_test) and _env("LOMI_API_BASE").startswith("https://")
+        return cle.startswith(PREFIXE_CLE) and not est_test and base_url().startswith("https://")
     return False
 
 
 def base_url() -> str:
+    """Live : `LOMI_API_BASE` (https seulement, vérifié par `configure`), à défaut
+    l'adresse live confirmée par le support. Sandbox : toujours SANDBOX_BASE."""
     if _mode() == "live":
-        return _env("LOMI_API_BASE").rstrip("/")
+        return (_env("LOMI_API_BASE") or LIVE_BASE).rstrip("/")
     return SANDBOX_BASE
 
 
@@ -123,8 +168,7 @@ def create_checkout(amount: int, titre: str, ref: str, success_url: str,
                           allow_redirects=False)
     except requests.RequestException as e:
         raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
-    if not (200 <= r.status_code < 300):
-        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    _verifier_statut(r)
     try:
         d = r.json()
     except ValueError:
@@ -234,8 +278,7 @@ def lire_paiement(session_id: str = "", tx_id: str = "") -> dict:
                          timeout=TIMEOUT_LECTURE, allow_redirects=False)
     except requests.RequestException as e:
         raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
-    if not (200 <= r.status_code < 300):
-        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    _verifier_statut(r)
     try:
         brut = r.json()
     except ValueError:
@@ -265,8 +308,7 @@ def _get(chemin: str, params: "dict | None" = None) -> dict:
                          timeout=TIMEOUT_LECTURE, allow_redirects=False)
     except requests.RequestException as e:
         raise LomiError(f"lomi injoignable ({type(e).__name__})") from None
-    if not (200 <= r.status_code < 300):
-        raise LomiError(f"lomi a répondu HTTP {r.status_code}")
+    _verifier_statut(r)
     try:
         brut = r.json()
     except ValueError:
@@ -375,55 +417,110 @@ def _rang(tx: dict) -> int:
     return _PRIORITE.get(tx["statut"], len(_PRIORITE))
 
 
-def _transactions_de_session(session_id: str) -> tuple:
-    """(transactions normalisées de la session, recherche tronquée), lues dans GET /transactions.
+def _plus_restrictive(a: dict, b: dict) -> dict:
+    """Deux copies d'une même transaction au même rang : la plus restrictive (échec
+    fermé). Remboursement illisible > remboursement plus élevé > l'autre."""
+    def poids(tx):
+        r = tx.get("montant_rembourse")
+        return float("inf") if r is None else r
+    return b if poids(b) > poids(a) else a
+
+
+# Marge sur les horloges (Wapy, lomi) pour arrêter la pagination : une entrée n'est
+# « avant la ligne » que si elle la précède de plus d'une heure.
+MARGE_HORLOGE = timedelta(hours=1)
+
+
+def _date_utc(v) -> "datetime | None":
+    """Date ISO-8601 d'une entrée lomi, en UTC sans fuseau (comme en base) ; None si illisible."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    try:
+        d = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(timezone.utc).replace(tzinfo=None)
+    return d
+
+
+def _transactions_de_session(session_id: str, depuis: "datetime | None" = None,
+                             filtres: "dict | None" = None, par_id: "dict | None" = None) -> tuple:
+    """(transactions normalisées de la session, recherche tronquée, completed sans
+    identifiant), lues dans GET /transactions.
 
     Confirmé sur le sandbox (27/10/2026) : la session ne donne pas sa transaction et
     la liste ignore les filtres de session (`checkout_session_id`, `checkoutSessionId`,
     `session_id`) : elle est filtrée ICI, sur metadata.checkoutSessionId.
     Dédoublonnées par `transaction_id` (une page rendue deux fois, un curseur ignoré
     ou tournant ne font jamais un « double paiement ») ; une même transaction vue deux
-    fois garde son état le plus avancé ; une entrée sans identifiant est ignorée.
+    fois garde son état le plus avancé, et à rang égal la copie la plus restrictive.
+    Une entrée sans identifiant n'est jamais choisie ; si elle se dit `completed`, le
+    troisième élément le signale (un échec lu ne fermera alors rien).
     Tronquée : la liste annonçait une suite (`has_more`) qui n'a pas été lue (pages
     épuisées, curseur absent ou répété) ; « rien trouvé » n'y vaut pas « rien chez lomi ».
+    `depuis` (création de la ligne) : une entrée datée (`created_at`) de plus d'une
+    heure avant elle arrête la pagination après sa page, la recherche est alors
+    complète (les pages suivantes sont plus anciennes encore). À confirmer : ordre de
+    la liste ; sans date lisible, la pagination continue (bornée à LISTE_PAGES_MAX).
     Liste illisible : LomiError. Une entrée étrange est ignorée, jamais fatale.
+
+    Confirmé par le support lomi (27/10/2026) : seuls les filtres `provider`, `status`,
+    `type`, `currency`, `paymentMethod`, `startDate`, `endDate` existent. `filtres` est
+    envoyé tel quel, mais rien n'en dépend : type, statut et session sont revérifiés
+    ici (un filtre ignoré ne change que le nombre d'entrées lues). `par_id` : résultats
+    déjà réunis (une seconde requête s'y ajoute, dédoublonnée).
     """
-    par_id, curseur, vus = {}, None, set()
+    par_id = {} if par_id is None else par_id
+    curseur, vus, completed_sans_id = None, set(), False
+    seuil = depuis - MARGE_HORLOGE if isinstance(depuis, datetime) else None
     for _page in range(LISTE_PAGES_MAX):
-        params = {"limit": LISTE_LIMITE}
+        params = {"limit": LISTE_LIMITE, **(filtres or {})}
         if curseur is not None:
-            # À confirmer sur le sandbox : nom du paramètre de page suivante (`cursor`).
+            # À confirmer (le support lomi n'a pas répondu) : nom du paramètre de page
+            # suivante (`cursor`). Faux, la même page revient : dédoublonnée, 3 pages au plus.
             params["cursor"] = curseur
         page = _get("/transactions", params)
         donnees = page.get("data")
         if not isinstance(donnees, list):
             raise LomiError("liste de transactions lomi inattendue")
+        avant_la_ligne = False
         for brute in donnees:
             try:
                 brute = _dict(brute)
+                if seuil is not None:
+                    cree = _date_utc(brute.get("created_at"))
+                    if cree is not None and cree < seuil:
+                        avant_la_ligne = True
                 # Une autre écriture de la même session (un remboursement, par exemple)
                 # n'est jamais prise pour le paiement.
                 if not _est_paiement(brute):
                     continue
                 tx = _transaction(brute)
-                if tx["session_id"] != session_id or not tx["tx_id"]:
+                if tx["session_id"] != session_id:
+                    continue
+                if not tx["tx_id"]:
+                    completed_sans_id = completed_sans_id or tx["statut"] == "completed"
                     continue
                 deja = par_id.get(tx["tx_id"])
                 if deja is None or _rang(tx) < _rang(deja):
                     par_id[tx["tx_id"]] = tx
+                elif _rang(tx) == _rang(deja):
+                    par_id[tx["tx_id"]] = _plus_restrictive(deja, tx)
             except Exception:
                 continue  # une entrée étrange ne casse jamais la lecture de la liste
-        if page.get("has_more") is not True:
-            return list(par_id.values()), False
+        if page.get("has_more") is not True or avant_la_ligne:
+            return list(par_id.values()), False, completed_sans_id
         suivant = _txt(page.get("next_cursor"))
         if not suivant or suivant in vus:
-            return list(par_id.values()), True
+            return list(par_id.values()), True, completed_sans_id
         vus.add(suivant)
         curseur = suivant
-    return list(par_id.values()), True
+    return list(par_id.values()), True, completed_sans_id
 
 
-def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
+def lire_paiement_verifie(session_id: str = "", tx_id: str = "", depuis: "datetime | None" = None,
+                          avec_echecs: bool = False) -> dict:
     """Relecture qui fait foi : la décision vient TOUJOURS de la transaction.
 
     Sur une session, montant, devise et référence ne sont que l'écho de NOTRE
@@ -441,7 +538,12 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
     transaction, "" : lomi ne l'y met pas), session_id (portée par la transaction,
     jamais l'argument), tx_id, environnement (de la transaction), statut_session,
     ref_session, source, ambigu, par_liste (transaction trouvée dans la liste),
-    tronquee (recherche incomplète).
+    tronquee (recherche incomplète), completed_sans_id (une entrée `completed` sans
+    identifiant pour la session). `depuis` : création de la ligne (`startDate` de la
+    liste et arrêt anticipé de la pagination, voir `_transactions_de_session`).
+    `avec_echecs` (ligne de 24 h ou plus) : sans transaction completed, la liste est
+    relue sans filtre de statut (pending, failed). Une limite de débit (429) lève
+    LomiLimiteError.
     """
     if not configure():
         raise LomiError("lomi non configuré")
@@ -452,7 +554,8 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
         raise LomiError("identifiant de paiement manquant")
     vide = {"statut": "inconnu", "montant": 0, "montant_net": 0, "montant_brut": 0, "montant_rembourse": 0,
             "devise": "", "ref": "", "tx_id": "", "session_id": "", "environnement": "", "statut_session": "",
-            "ref_session": "", "source": "session", "ambigu": False, "par_liste": False, "tronquee": False}
+            "ref_session": "", "source": "session", "ambigu": False, "par_liste": False, "tronquee": False,
+            "completed_sans_id": False}
     if tx_id:
         # Confirmé sur le sandbox (27/10/2026) : GET /transactions/{transaction_id}.
         o = _deballer(_get(f"/transactions/{tx_id}"))
@@ -466,9 +569,26 @@ def lire_paiement_verifie(session_id: str = "", tx_id: str = "") -> dict:
     # Confirmé sur le sandbox (27/10/2026) : GET /checkout-sessions/{checkout_session_id},
     # `status` et notre `metadata.wapy_ref` ; aucun identifiant de transaction.
     session = _deballer(_get(f"/checkout-sessions/{session_id}"))
-    vide.update(statut_session=_statut(session.get("status")), ref_session=_ref(session))
-    trouvees, tronquee = _transactions_de_session(session_id)
-    vide["tronquee"] = tronquee
+    statut_session = _statut(session.get("status"))
+    vide.update(statut_session=statut_session, ref_session=_ref(session))
+    # Confirmé par le support lomi : pas de filtre de session ; d'abord les paiements
+    # `completed` créés depuis la ligne (5 min de marge), filtrés ensuite ici.
+    filtres = {"status": "completed", "type": "payment"}
+    if isinstance(depuis, datetime):
+        filtres["startDate"] = (depuis - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    par_id = {}
+    _trouvees, tronquee, completed_sans_id = _transactions_de_session(session_id, depuis, filtres, par_id)
+    if (not any(tx["statut"] == "completed" for tx in par_id.values()) and statut_session != "completed"
+            and statut_session != "expired" and (statut_session == "failed" or avec_echecs)):
+        # Seconde requête, sans filtre de statut, seulement quand un échec ou une attente
+        # change la décision : session échouée ou annulée (l'échec ferme la ligne), ou
+        # ligne de 24 h ou plus (`avec_echecs` : pending l'expire, failed la ferme).
+        # Session payée : jamais fermée ; expirée : la règle des 2 h suffit.
+        sans_statut = {k: v for k, v in filtres.items() if k != "status"}
+        _t, tronquee_2, sans_id_2 = _transactions_de_session(session_id, depuis, sans_statut, par_id)
+        tronquee, completed_sans_id = tronquee or tronquee_2, completed_sans_id or sans_id_2
+    trouvees = list(par_id.values())
+    vide.update(tronquee=tronquee, completed_sans_id=completed_sans_id)
     if not trouvees:
         return dict(vide, source="liste_tronquee" if tronquee else "session")
     if sum(1 for tx in trouvees if tx["statut"] == "completed") > 1:

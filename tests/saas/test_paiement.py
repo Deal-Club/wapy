@@ -1067,3 +1067,98 @@ def test_r2_sans_remboursement_active(sf, alertes, rembourse):
     t = _etablissement(s, statut="trial", plan="")
     p = _ligne_reelle(s, t)
     assert paiement.traiter_lecture(s, p, _lecture_reelle(montant_rembourse=rembourse), MAINTENANT) == "completed"
+
+
+# --- Revue, 3e passe -------------------------------------------------------------------
+
+@pytest.mark.parametrize("statut_tx", ["failed", "expired", "refunded"])
+@pytest.mark.parametrize("age_h", [2, 25, 24 * 60])
+def test_r3_session_payee_chez_lomi_jamais_fermee(sf, alertes, statut_tx, age_h):
+    # Premier essai échoué, second réussi mais invisible : la session `completed` prime,
+    # à tout âge et quel que soit l'état de la transaction trouvée.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    p.created_at = MAINTENANT - timedelta(hours=age_h)
+    s.commit()
+    lu = _lecture_reelle(statut=statut_tx, statut_session="completed", par_liste=True)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "attente"
+    assert p.status == "pending"
+    assert s.get(models.Subscription, t.id).status == "trial"
+
+
+def test_r3_entree_completed_sans_identifiant_empeche_la_fermeture(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    p.created_at = MAINTENANT - timedelta(hours=30)
+    s.commit()
+    lu = _lecture_reelle(statut="failed", statut_session="expired", par_liste=True, completed_sans_id=True)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "attente"
+    assert p.status == "pending"
+
+
+def test_r3_remboursement_illisible_a_sa_propre_alerte(sf, alertes):
+    # Une alerte « incomplète » antérieure (clé générique) ne masque pas celle du remboursement illisible.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(devise=""), MAINTENANT) == "indetermine"
+    for _ in range(2):
+        assert paiement.traiter_lecture(s, p, _lecture_reelle(montant_rembourse=None), MAINTENANT) == "indetermine"
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 2 and "remboursé illisible" in textes[1] and "décision manuelle" in textes[1]
+
+
+@pytest.mark.parametrize("cas", ["deux_options", "deux_renouvellements"])
+def test_r3_appliquer_relit_l_etablissement_et_l_abonnement(sf_fichier, cas):
+    """Deux paiements DIFFÉRENTS du même établissement : la session A tient des copies
+    périmées de l'abonnement quand B valide son activation ; A doit relire (sous le
+    verrou de l'établissement) avant d'appliquer, sinon un droit payé est perdu."""
+    sf = sf_fichier
+    s = sf()
+    fin = datetime.utcnow() + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="essentiel", fin=fin)
+    if cas == "deux_options":
+        a = _paiement(s, t, "addon", addons=["voice"], amount=billing.ADDONS["voice"]["price"])
+        b = _paiement(s, t, "addon", addons=["vision"], amount=billing.ADDONS["vision"]["price"])
+    else:
+        a = _paiement(s, t, "subscription", plan="essentiel")
+        b = _paiement(s, t, "subscription", plan="essentiel")
+    sa = sf()
+    pa = sa.get(models.Payment, a.id)
+    sa.get(models.Tenant, t.id)
+    sa.get(models.Subscription, t.id)  # copies chargées AVANT l'activation de B
+    sb = sf()
+    assert paiement.appliquer(sb, sb.get(models.Payment, b.id)) == "completed"
+    sb.commit()
+    sb.close()
+    assert paiement.appliquer(sa, pa) == "completed"
+    sa.commit()
+    sa.close()
+    v = sf()
+    sub = v.get(models.Subscription, t.id)
+    if cas == "deux_options":
+        assert sorted(sub.addons) == ["vision", "voice"]
+    else:
+        assert sub.current_period_end == fin + 2 * PERIODE
+
+
+def test_r3_appliquer_verrouille_l_etablissement(sf, monkeypatch):
+    # Le verrou de l'établissement est toujours demandé (FOR UPDATE, sans SKIP LOCKED :
+    # il attend), après celui de la ligne de paiement.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _paiement(s, t, "subscription", plan="pro")
+    verrous = []
+    vrai_execute = s.execute
+
+    def execute(stmt, *a, **k):
+        verrou = getattr(stmt, "_for_update_arg", None)
+        if verrou is not None:
+            verrous.append((stmt.column_descriptions[0]["entity"].__name__, bool(verrou.skip_locked)))
+        return vrai_execute(stmt, *a, **k)
+
+    monkeypatch.setattr(s, "execute", execute)
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT) == "completed"
+    assert verrous == [("Payment", True), ("Tenant", False)]

@@ -802,16 +802,11 @@ def test_migrations_jusqu_a_la_tete_sur_postgresql(serveur, faux_lomi, depart):
 
 
 # --- 6. Deux paiements DIFFÉRENTS du même établissement en même temps ----------------
-# Hors du périmètre « une ligne activée deux fois » : le verrou de ligne protège chaque
-# paiement, pas l'abonnement qu'ils modifient tous deux.
+# Le verrou de ligne protège chaque paiement ; celui de l'établissement (pris par
+# `paiement.appliquer`, FOR UPDATE, après celui de la ligne) protège l'abonnement
+# qu'ils modifient tous deux. Défaut trouvé le 27/10/2026 (PostgreSQL 16), corrigé
+# en 3e passe : ce test était `xfail(strict=True)`.
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DÉFAUT CONNU (27/10/2026, PostgreSQL 16) : `paiement.appliquer` lit l'abonnement sans "
-    "verrou (`s.get(Subscription)`) puis l'écrit en entier : deux activations de paiements "
-    "DIFFÉRENTS du même établissement dont les décisions se chevauchent perdent une mise à "
-    "jour (une option ou une période payée disparaît, les deux lignes restent `completed`, "
-    "aucune alerte). Correctif proposé : verrouiller la ligne de l'établissement (FOR UPDATE) "
-    "et relire l'abonnement (populate_existing) avant de l'appliquer."))
 @pytest.mark.parametrize("cas", ["deux_options", "deux_renouvellements"])
 def test_deux_paiements_concurrents_du_meme_etablissement_aucun_droit_perdu(base, faux_lomi, alertes, cas):
     """Deux lignes distinctes (deux options, ou deux renouvellements payés) du même

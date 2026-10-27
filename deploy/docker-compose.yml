@@ -56,7 +56,8 @@ services:
       # BILLING_PROVIDER vide = lomi seulement en live avec des clés cohérentes,
       # GeniusPay sinon. `lomi` en sandbox ne vaut que pour LOMI_SANDBOX_TENANTS
       # (numéros d'établissements, séparés par des virgules) ; les autres paient via
-      # GeniusPay. LOMI_API_BASE : adresse live, obligatoire en live.
+      # GeniusPay. LOMI_API_BASE : adresse live, vide = https://api.lomi.africa
+      # (support lomi, 27/10/2026) ; la clé (lomi_sk_test_ ou lomi_sk_) choisit l'environnement.
       - LOMI_SECRET_KEY=${LOMI_SECRET_KEY:-}
       - LOMI_WEBHOOK_SECRET=${LOMI_WEBHOOK_SECRET:-}
       - LOMI_ENV=${LOMI_ENV:-sandbox}
