@@ -85,6 +85,26 @@ def test_creation_envoie_cle_et_reference(monkeypatch):
                  "expires_at": "2026-01-01T00:00:00Z"}
 
 
+def test_creation_lit_la_reponse_reelle_du_sandbox(monkeypatch):
+    """Réponse observée sur le sandbox le 27/10/2026 : l'identifiant de session
+    est `checkout_session_id`, pas `id` comme le dit la documentation."""
+    monkeypatch.setattr(requests, "post", lambda url, **kw: Rep({
+        "checkout_session_id": "20664d9e-6686-4dda-9010-b4acd3a03ef2",
+        "checkout_url": "https://pay.lomi.africa/cs_ar7kvtaua6uqnq",
+        "amount": 9900, "currency_code": "XOF",
+        "expires_at": "2026-10-27T09:55:32.495885+00:00", "environment": "test"}))
+    r = lomi.create_checkout(9900, "Abonnement", "ref-9", "https://ok", "https://ko")
+    assert r["session_id"] == "20664d9e-6686-4dda-9010-b4acd3a03ef2"
+    assert r["url"] == "https://pay.lomi.africa/cs_ar7kvtaua6uqnq"
+
+
+def test_creation_sans_aucun_identifiant_de_session_est_refusee(monkeypatch):
+    monkeypatch.setattr(requests, "post", lambda url, **kw: Rep({
+        "checkout_url": "https://pay.lomi.africa/cs_x", "amount": 9900}))
+    with pytest.raises(lomi.LomiError):
+        lomi.create_checkout(9900, "t", "r", "https://ok", "https://ko")
+
+
 def test_creation_ne_reessaie_pas(monkeypatch):
     appels = []
 

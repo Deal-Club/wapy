@@ -126,9 +126,12 @@ def create_checkout(amount: int, titre: str, ref: str, success_url: str,
         d = r.json()
     except ValueError:
         raise LomiError("réponse lomi illisible") from None
-    if not isinstance(d, dict) or not d.get("id") or not d.get("checkout_url"):
+    # Confirmé sur le sandbox (27/10/2026) : l'identifiant est `checkout_session_id`
+    # (la documentation dit `id`, gardé en repli).
+    sid = d.get("checkout_session_id") or d.get("id") if isinstance(d, dict) else None
+    if not sid or not d.get("checkout_url"):
         raise LomiError("réponse lomi inattendue")
-    return {"session_id": str(d["id"]), "url": str(d["checkout_url"]),
+    return {"session_id": str(sid), "url": str(d["checkout_url"]),
             "expires_at": d.get("expires_at") or ""}
 
 
