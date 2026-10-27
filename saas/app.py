@@ -1294,6 +1294,19 @@ def create_app(session_factory=None, channel_factory=None, brain=None, wa_module
             "catalogue": billing.catalogue(),
         }
 
+    @app.get("/api/billing/historique")
+    def billing_historique(tenant=Depends(current_tenant), s=Depends(db)):
+        from saas import facturation
+        return {"paiements": facturation.historique(s, tenant.id)}
+
+    @app.get("/api/billing/facture/{payment_id}")
+    def billing_facture(payment_id: int, tenant=Depends(current_tenant), s=Depends(db)):
+        from saas import facturation
+        f = facturation.facture(s, tenant, payment_id)
+        if f is None:
+            raise HTTPException(status_code=404, detail="Facture introuvable")
+        return f
+
     @app.post("/api/billing/subscribe")
     def billing_subscribe(body: SubscribeIn, tenant=Depends(owner_tenant), s=Depends(db)):
         from saas import billing, geniuspay

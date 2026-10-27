@@ -578,6 +578,8 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     # signé, sans jamais remplacer une transaction déjà connue.
     payment.provider_tx_id = (_tx_sur(payment, lecture.get("tx_id"), now) or payment.provider_tx_id
                               or _tx_sur(payment, tx_signale, now) or None)
+    if brut is not None:
+        payment.montant_paye = int(round(brut))
     return appliquer(s, payment, now)
 
 

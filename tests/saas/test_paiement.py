@@ -860,6 +860,7 @@ def test_reel_lecture_de_la_vraie_transaction_active(sf, monkeypatch, alertes):
     assert p.provider_tx_id == reel.TX_ID
     sub = s.get(models.Subscription, t.id)
     assert (sub.status, sub.plan) == ("active", "essentiel")
+    assert p.montant_paye == 10359  # facturation : prix + frais réellement payés
     assert _envoyer(s, alertes) == []
 
 

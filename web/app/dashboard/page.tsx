@@ -748,6 +748,14 @@ function BillingTab() {
   const owned = new Set<string>(b.addons || []);
   const planFeats = new Set<string>(currentPlan?.features || []);
   const availableAddons = cat.addons.filter((a: any) => !owned.has(a.key) && !(a.feature && planFeats.has(a.feature)));
+  // Options possédées : facturées, sauf celles déjà comprises dans la formule (ex. après une montée de gamme).
+  const ownedList = cat.addons.filter((a: any) => owned.has(a.key));
+  const includedAddons = ownedList.filter((a: any) => a.feature && planFeats.has(a.feature));
+  const ownedAddons = ownedList.filter((a: any) => !(a.feature && planFeats.has(a.feature)));
+  const monthly = currentPrice + ownedAddons.reduce((sum: number, a: any) => sum + a.price, 0);
+  const daysLeft: number | null = b.current_period_end
+    ? Math.ceil((new Date(b.current_period_end).getTime() - Date.now()) / 86400000)
+    : null;
 
   // --- Vue SOUSCRIPTION (essai/expiré) ---
   const selectedPlan = cat.plans.find((p: any) => p.key === plan);
@@ -757,13 +765,34 @@ function BillingTab() {
 
   return (
     <div className="space-y-4">
-      <div className="card">
-        <h3 className="font-display text-xl">Votre abonnement</h3>
-        <p className="mt-1 text-sm">
-          Statut : <b>{statusLabel[b.status] || b.status}</b>
-          {b.plan && <> · Formule : <b>{currentPlan?.label || b.plan}</b></>}
-          {b.current_period_end && <> · Jusqu'au {b.current_period_end.slice(0, 10)}</>}
-        </p>
+      <div className="card space-y-3">
+        <h3 className="font-display text-xl">Mon abonnement</h3>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <div className="text-sm text-muted">Formule</div>
+            <div className="font-display text-2xl">{currentPlan?.label || (b.status === "trial" ? "Essai gratuit" : "Aucune")}</div>
+            {currentPlan && <div className="text-sm text-muted">{fmt(currentPlan.price)} {cat.currency}/mois</div>}
+          </div>
+          <span className={`pill text-xs ${isActive ? "bg-emerald-soft text-emerald-dark" : "bg-surface text-muted"}`}>{statusLabel[b.status] || b.status}</span>
+        </div>
+        {b.current_period_end && (
+          <p className="text-sm">
+            {isActive ? "Prochain renouvellement" : b.status === "trial" ? "Fin de l'essai" : "Expiré depuis"} : <b>{new Date(b.current_period_end).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" })}</b>
+            {daysLeft !== null && daysLeft >= 0 && <span className="text-muted"> · {daysLeft} jour{daysLeft > 1 ? "s" : ""} restant{daysLeft > 1 ? "s" : ""}</span>}
+          </p>
+        )}
+        {isActive && currentPlan && (
+          <div className="rounded-xl border border-line px-3 py-2 text-sm">
+            <div className="flex justify-between"><span>{currentPlan.label}</span><span>{fmt(currentPlan.price)} {cat.currency}</span></div>
+            {ownedAddons.map((a: any) => (
+              <div key={a.key} className="flex justify-between text-muted"><span>+ {a.label}</span><span>{fmt(a.price)} {cat.currency}</span></div>
+            ))}
+            {includedAddons.map((a: any) => (
+              <div key={a.key} className="flex justify-between text-muted"><span>{a.label}</span><span>inclus</span></div>
+            ))}
+            <div className="mt-1 flex justify-between border-t border-line pt-1 font-medium"><span>Montant mensuel</span><span>{fmt(monthly)} {cat.currency}</span></div>
+          </div>
+        )}
         {b.status === "trial" && <p className="mt-1 text-sm text-muted">Essai gratuit de {cat.trial_days} jours, tout inclus. Choisissez une formule avant la fin pour ne pas être coupé.</p>}
         {b.features?.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5">
@@ -865,6 +894,74 @@ function BillingTab() {
         </>
       )}
       {msg && <p className="text-sm text-brand">{msg}</p>}
+      <PaymentHistory />
+    </div>
+  );
+}
+
+const esc = (v: any) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+
+function openInvoice(f: any) {
+  const fmt = (n: number) => Number(n).toLocaleString("fr-FR");
+  const v = f.vendeur || {};
+  const date = new Date(f.date).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
+  const rows = f.lignes.map((l: any) => `<tr><td>${esc(l.libelle)}</td><td class="r">${fmt(l.montant)} ${esc(f.devise)}</td></tr>`).join("");
+  const w = window.open("", "_blank");
+  if (!w) return;
+  w.document.write(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Facture ${esc(f.numero)}</title>
+<style>body{font:14px system-ui,sans-serif;max-width:720px;margin:32px auto;padding:0 16px;color:#111}h1{font-size:24px;margin:0}
+.top{display:flex;justify-content:space-between;gap:24px}table{width:100%;border-collapse:collapse;margin-top:28px}
+td,th{padding:8px 4px;border-bottom:1px solid #ddd;text-align:left}.r{text-align:right}.tot td{font-weight:700;border-bottom:0}
+.m{color:#555;font-size:12px;margin-top:24px}button{margin-top:20px;padding:8px 16px}@media print{button{display:none}}</style></head><body>
+<div class="top"><div><h1>Facture</h1><div>N° ${esc(f.numero)}</div><div>Date : ${esc(date)}</div></div>
+<div style="text-align:right"><b>${esc(v.nom)}</b><br>${esc(v.adresse)}<br>${v.identifiant ? "N° " + esc(v.identifiant) + "<br>" : ""}${esc(v.email)}</div></div>
+<p style="margin-top:28px"><b>Facturé à :</b><br>${esc(f.client?.nom)}</p>
+<table><tr><th>Désignation</th><th class="r">Montant</th></tr>${rows}
+<tr class="tot"><td>Total payé</td><td class="r">${fmt(f.total)} ${esc(f.devise)}</td></tr></table>
+<p class="m">Payée en ligne. Référence : ${esc(f.reference)}.${v.mention ? " " + esc(v.mention) : ""}</p>
+<button onclick="window.print()">Imprimer / enregistrer en PDF</button></body></html>`);
+  w.document.close();
+}
+
+function PaymentHistory() {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [err, setErr] = useState("");
+  const fmt = (n: number) => n.toLocaleString("fr-FR");
+  useEffect(() => {
+    api.getBillingHistory().then((d) => setRows(d.paiements || [])).catch(() => setErr("Historique indisponible pour le moment."));
+  }, []);
+  async function facture(id: number) {
+    try { openInvoice(await api.getInvoice(id)); } catch (e: any) { setErr(e.message || "Facture indisponible"); }
+  }
+  const tone: Record<string, string> = {
+    paye: "bg-emerald-soft text-emerald-dark", attente: "bg-surface text-muted",
+    echec: "bg-surface text-brand", rembourse: "bg-surface text-muted", verification: "bg-surface text-muted",
+  };
+  return (
+    <div className="card space-y-3">
+      <h3 className="font-display text-xl">Historique des paiements</h3>
+      {err && <p className="text-sm text-brand">{err}</p>}
+      {rows && rows.length === 0 && <p className="text-sm text-muted">Aucun paiement pour le moment.</p>}
+      {rows && rows.length > 0 && (
+        <div className="space-y-2">
+          {rows.map((r) => (
+            <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line px-3 py-2 text-sm">
+              <div>
+                <div className="font-medium">{r.description}</div>
+                <div className="text-xs text-muted">
+                  {new Date(r.date).toLocaleDateString("fr-FR")}
+                  {r.frais > 0 && <> · {fmt(r.prix)} + {fmt(r.frais)} de frais de paiement</>}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <b>{fmt(r.total)} {r.devise}</b>
+                <span className={`pill text-xs ${tone[r.statut.cle] || ""}`}>{r.statut.libelle}</span>
+                {r.facture && <button className="chip" onClick={() => facture(r.id)}>Facture</button>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

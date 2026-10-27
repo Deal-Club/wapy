@@ -199,6 +199,8 @@ export const api = {
   testConnector: (query: string) =>
     req("/api/connector/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query }) }),
   getBilling: () => req("/api/billing"),
+  getBillingHistory: () => req("/api/billing/historique"),
+  getInvoice: (id: number) => req(`/api/billing/facture/${id}`),
   subscribe: (plan: string, addons: string[]) =>
     req("/api/billing/subscribe", {
       method: "POST",

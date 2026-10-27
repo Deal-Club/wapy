@@ -562,6 +562,11 @@ class Payment(Base):
     # lomi : environnement (sandbox | live) à la création. Seul ce même environnement
     # peut conclure la ligne ; NULL = jamais conclue automatiquement.
     environnement = Column(String(10), nullable=True)
+    # Montant réellement payé par le client (prix + frais du fournisseur), lu chez lomi.
+    # NULL = inconnu (GeniusPay, anciennes lignes) : on facture alors le prix seul.
+    montant_paye = Column(Integer, nullable=True)
+    # Numéro de facture « F-AAAA-NNNNNN », attribué une fois, dans l'ordre, aux paiements conclus.
+    facture_numero = Column(String(20), unique=True, nullable=True)
 
 
 class WebhookEvent(Base):

@@ -129,5 +129,5 @@ def test_environnement_de_paiement_base_neuve_et_ancienne(tmp_path):
     eng = sa.create_engine(url)
     with eng.connect() as c:
         assert c.execute(sa.text("SELECT environnement FROM payments WHERE id = 1")).scalar() is None
-        assert c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0007"
+        assert c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0008"
     eng.dispose()
