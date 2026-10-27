@@ -908,3 +908,79 @@ def test_livraison_perdant_la_course_d_unicite_ne_defait_aucune_activation(
     assert alertes == []
     print(f"\n[pg] conflit d'unicité webhook_events ({activateur}) : codes {codes}, 1 activation validée, "
           "1 événement, rollback de la perdante sans effet")
+
+
+# --- 5. GeniusPay : même webhook livré deux fois en même temps -----------------------
+
+@pytest.mark.parametrize("genre", ["upgrade", "addon"])
+def test_geniuspay_meme_webhook_en_double_une_seule_application(base, alertes, monkeypatch, genre):
+    """Deux fils livrent le MÊME `payment.success` GeniusPay (ligne `pending`) par
+    l'application complète : l'un rend `ok` (completed), l'autre `already-processed`
+    (ligne verrouillée puis relue). Aucun `anomalie`/`deja_inclus` n'écrase le
+    `completed`, aucune fausse alerte, l'abonnement ne change qu'une fois."""
+    monkeypatch.setenv("GENIUSPAY_WEBHOOK_SECRET", "whsec_op")
+    vraie = paiement.appliquer
+    app = create_app(session_factory=base.sf)
+    TestClient(app).post("/webhook/geniuspay", content=b"{}", headers={"X-Webhook-Signature": "0"})  # pile de middlewares
+    tenir = {"s": 0.0}
+
+    def appliquer_lent(*a, **k):
+        res = vraie(*a, **k)
+        time.sleep(tenir["s"])  # verrous tenus avant le commit : l'autre livraison doit attendre
+        return res
+
+    monkeypatch.setattr(paiement, "appliquer", appliquer_lent)
+    cumul = Counter()
+    for tour in range(TOURS):
+        tenir["s"] = 0.0 if tour % 2 == 0 else 0.1
+        tid, fin = _abonne(base.sf)  # Starter actif, sans option
+        ref = f"GP-{uuid.uuid4().hex[:12]}"
+        if genre == "upgrade":
+            montant = billing.PLANS["pro"]["price"] - PRIX
+            meta = {"plan": "pro", "kind": "upgrade"}
+        else:
+            montant = PRIX_OPTION
+            meta = {"addon": "voice", "kind": "addon"}
+        s = base.sf()
+        try:
+            p = models.Payment(tenant_id=tid, provider="geniuspay", reference=ref, kind=genre, amount=montant,
+                               plan=meta.get("plan", ""), addons=[meta["addon"]] if "addon" in meta else [],
+                               status="pending", description="essai", currency="XOF")
+            s.add(p)
+            s.commit()
+            pid = p.id
+        finally:
+            s.close()
+        corps = json.dumps({"event": "payment.success",
+                            "data": {"reference": ref, "metadata": {**meta, "tenant_id": tid}}})
+        ts = str(int(time.time()))
+        sig = hmac.new(b"whsec_op", f"{ts}.{corps}".encode(), hashlib.sha256).hexdigest()
+        barriere = threading.Barrier(2)
+        reponses = []
+
+        def livrer():
+            c = TestClient(app)
+            barriere.wait(timeout=ATTENTE)
+            r = c.post("/webhook/geniuspay", content=corps, headers={
+                "X-Webhook-Signature": sig, "X-Webhook-Timestamp": ts, "X-Webhook-Event": "payment.success"})
+            reponses.append((r.status_code, r.json().get("status")))
+
+        assert _en_parallele([livrer, livrer]) == []
+        assert sorted(reponses) == [(200, "already-processed"), (200, "ok")], reponses
+        s = base.sf()
+        try:
+            p = s.get(models.Payment, pid)
+            sub = s.get(models.Subscription, tid)
+            assert p.status == "completed", p.status
+            if genre == "upgrade":
+                assert sub.plan == "pro" and list(sub.addons or []) == []
+            else:
+                assert sub.plan == "essentiel" and list(sub.addons or []) == ["voice"]
+            assert sub.current_period_end == fin, (sub.current_period_end, fin)  # période inchangée
+        finally:
+            s.close()
+        assert alertes == [], alertes
+        cumul["tours"] += 1
+    assert base.schema.connexions("idle in transaction%") == 0
+    print(f"\n[pg] geniuspay {genre} : {cumul['tours']} tours, ok + already-processed à chaque tour, "
+          "completed jamais écrasé, aucune alerte")
