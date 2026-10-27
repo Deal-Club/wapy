@@ -1203,3 +1203,95 @@ def test_boucle_un_rattrapage_en_erreur_ne_saute_pas_la_suite(monkeypatch):
         asyncio.run(health.run_health_loop(object(), object(), interval=999))
     assert appels == ["check_once", "enforce_subscriptions", "send_booking_reminders",
                       "entretien_si_du", "relance"]
+
+
+# --- Formats confirmés sur le sandbox (27/10/2026) : le paiement n°12 de bout en bout ---
+
+import lomi_reel as reel  # noqa: E402  (module voisin, non collecté)
+
+
+class _RepReelle:
+    def __init__(self, d, status=200):
+        self._d, self.status_code = d, status
+
+    def json(self):
+        return reel.copie(self._d)
+
+
+def _lomi_reel(monkeypatch, pages):
+    """Faux GET avec les vraies réponses : la session, puis les pages de la liste
+    (par curseur) ; note (chemin, curseur)."""
+    vus = []
+
+    def get(url, params=None, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        curseur = (params or {}).get("cursor")
+        vus.append((chemin, curseur))
+        if chemin == f"/checkout-sessions/{reel.SESSION_ID}":
+            return _RepReelle(reel.SESSION)
+        if chemin == "/transactions":
+            return _RepReelle(pages[curseur])
+        raise AssertionError(f"chemin inattendu {chemin}")
+
+    monkeypatch.setattr(requests, "get", get)
+    return vus
+
+
+def test_reel_paiement_12_active_par_le_rattrapage_une_seule_fois(sf, monkeypatch, alertes):
+    """Le cas réel : ligne `pending` sans transaction (webhook non rapproché), session
+    `completed` sans identifiant de transaction ; la transaction est en 2e page de la liste."""
+    s = sf()
+    fin = MAINTENANT + timedelta(days=3)
+    t = _etablissement(s, statut="active", plan="essentiel", fin=fin)
+    p = _paiement(s, t, plan="essentiel", session_id=reel.SESSION_ID, age=timedelta(minutes=8))
+    p.wapy_ref = reel.REF
+    s.commit()
+    autres = [reel.transaction(transaction_id=f"tx_autre_{i}", session=f"cs_autre_{i}") for i in range(2)]
+    vus = _lomi_reel(monkeypatch, {None: reel.liste(autres, has_more=True, next_cursor="cur_2"),
+                                   "cur_2": reel.liste([reel.TRANSACTION])})
+    # Vrai `lomi.lire_paiement_verifie` (aucun lecteur de test).
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    assert vus == [(f"/checkout-sessions/{reel.SESSION_ID}", None), ("/transactions", None),
+                   ("/transactions", "cur_2")]
+    assert _en_base(sf, p) == ("completed", reel.TX_ID, "active", fin + PERIODE)
+    assert alertes == []
+    # Cycles suivants : la ligne n'est plus relue, rien n'est réappliqué.
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=3)) == VIDE
+    assert len(vus) == 3
+    assert _en_base(sf, p) == ("completed", reel.TX_ID, "active", fin + PERIODE)
+    # Le webhook rejoué ensuite (transaction seule) : ligne déjà tranchée, 200, rien de plus.
+    vus_webhook = []
+
+    def get_tx(url, **kw):
+        vus_webhook.append(url[len(lomi.SANDBOX_BASE):])
+        return _RepReelle(reel.TRANSACTION)
+
+    monkeypatch.setattr(requests, "get", get_tx)
+    client = TestClient(create_app(session_factory=sf))
+    env = {"id": "evt_reel", "event": "PAYMENT_SUCCEEDED", "timestamp": datetime.now(timezone.utc).isoformat(),
+           "lomi_environment": "production", "data": reel.copie(reel.TRANSACTION)}
+    corps = json.dumps(env, separators=(",", ":")).encode()
+    r = client.post("/webhook/lomi", content=corps, headers={
+        "Content-Type": "application/json",
+        "X-Lomi-Signature": hmac.new(WHSEC.encode(), corps, hashlib.sha256).hexdigest(),
+        "X-Lomi-Timestamp": datetime.now(timezone.utc).isoformat()})
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert _en_base(sf, p) == ("completed", reel.TX_ID, "active", fin + PERIODE)
+    assert alertes == []  # même transaction : pas de « double débit »
+
+
+@pytest.mark.parametrize("cas", ["aucune", "deux_completed"])
+def test_reel_rattrapage_sans_transaction_sure_n_active_jamais(sf, monkeypatch, alertes, cas):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, plan="essentiel", session_id=reel.SESSION_ID, age=timedelta(hours=25))
+    p.wapy_ref = reel.REF
+    s.commit()
+    txs = {"aucune": [], "deux_completed": [reel.TRANSACTION, reel.transaction(transaction_id="tx_double")]}[cas]
+    _lomi_reel(monkeypatch, {None: reel.liste(txs)})
+    # Session `completed` : jamais une preuve ; plus de 24 h : la ligne est gardée, jamais expirée.
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, gardes=1)
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert any(GARDE in a for a in alertes)
+    if cas == "deux_completed":
+        assert any("plusieurs transactions" in a for a in alertes)

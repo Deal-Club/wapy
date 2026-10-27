@@ -108,6 +108,25 @@ def signaler_non_conclu(ident, motif: str, detail: str = "", now: "datetime | No
     return True
 
 
+def signaler_transaction_non_relue(tx_id: str, detail: str = "", now: "datetime | None" = None) -> bool:
+    """Succès signé qui ne cite que sa transaction, et celle-ci n'a pas pu être relue
+    pour retrouver la ligne : alerte directe, une fois par transaction et par jour,
+    identifiants seulement. Vrai si envoyée."""
+    jour = (now or datetime.utcnow()).date()
+    cle = ("transaction", tx_id)
+    if _NON_CONCLUS.get(cle) == jour:
+        return False
+    _NON_CONCLUS[cle] = jour
+    alerter(
+        "⚠️ <b>Paiement lomi : succès signé non conclu</b>\n"
+        f"Transaction {telegram._echapper(str(tx_id)[:120])} : relecture chez lomi impossible, "
+        "ligne Wapy non retrouvée.\n"
+        f"{detail + chr(10) if detail else ''}"
+        "Rien n'a été appliqué ; lomi rejouera et le rattrapage relira les paiements en attente. "
+        "Le client a peut-être payé : vérifier dans le tableau de bord lomi.")
+    return True
+
+
 def alerter(texte: str) -> None:
     """Message à l'opérateur. Ne lève jamais ; un échec est journalisé."""
     try:
@@ -326,16 +345,31 @@ def _avertir(payment, motif: str, now, message: str, *args) -> None:
         logger.warning(message, *args)
 
 
-def _indetermine(s, payment, absents: list, now=None) -> str:
-    """Relecture incomplète : rien n'est changé, l'opérateur est prévenu une fois."""
+def _indetermine(s, payment, absents: list, now=None, constat: str = "") -> str:
+    """Relecture incomplète : rien n'est changé, l'opérateur est prévenu une fois.
+    `constat` remplace « lomi n'indique pas : ... » dans l'alerte."""
     _avertir(payment, "incomplete", now, "Paiement %s : relecture lomi incomplète (%s), rien d'appliqué",
              payment.id, ", ".join(absents))
     if payment.id not in _INDETERMINES:
         _INDETERMINES.add(payment.id)
+        constat = constat or "lomi n'indique pas : " + ", ".join(absents)
         _signaler(s, payment, payment.kind, "relecture incomplète",
-                  f"lomi n'indique pas : {', '.join(absents)}. Rien n'a été appliqué ; "
+                  f"{constat}. Rien n'a été appliqué ; "
                   "la ligne reste en attente et sera relue.", durable=True)
     return "indetermine"
+
+
+# Environnement d'une TRANSACTION relue (`environment`), selon LOMI_ENV. Confirmé sur
+# le sandbox (27/10/2026) : « test ». À confirmer : la valeur en live.
+_ENV_TRANSACTION = {"sandbox": ("test", "sandbox"), "live": ("live", "production")}
+_ENV_CONNUS = {v for valeurs in _ENV_TRANSACTION.values() for v in valeurs}
+
+
+def _montant_lu(v):
+    """Montant d'une relecture : nombre fini non nul (int ou float), None sinon."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (0, float("inf"), float("-inf")):
+        return None
+    return int(v) if isinstance(v, float) and v.is_integer() else v
 
 
 def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
@@ -352,14 +386,16 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
 
     Issue : deja_traite | verrouille | attente | indetermine | failed | expired |
     refunded | anomalie | completed | deja_inclus. Échec fermé : seule une lecture
-    `completed` (d'une transaction) conforme active : devise XOF, montant net OU
-    brut égal à celui de la ligne, transaction rattachée à la ligne par notre
-    référence OU par notre session.
+    `completed` (d'une transaction) conforme active : devise XOF, montant net à
+    1 XOF près OU brut égal à celui de la ligne, transaction rattachée à la ligne par
+    notre référence OU par notre session, environnement de la transaction (s'il est
+    donné) celui de LOMI_ENV, référence de la session (si elle est donnée) la nôtre.
 
-    Lecture `completed` sans rattachement (ni référence ni session), sans montant ou
-    sans devise : `indetermine`, rien n'est changé (la ligne reste `pending` et sera
-    relue), une seule alerte par paiement et par processus. Seule une valeur
-    PRÉSENTE et différente donne `anomalie` (issue définitive).
+    Lecture `completed` sans rattachement (ni référence ni session), sans montant,
+    sans devise ou d'un environnement inconnu, ou plusieurs transactions `completed`
+    pour la session (`ambigu`) : `indetermine`, rien n'est changé (la ligne reste
+    `pending` et sera relue), une seule alerte par paiement et par processus. Seule
+    une valeur PRÉSENTE et différente donne `anomalie` (issue définitive).
     """
     if payment.status in TRANCHES:
         return "deja_traite"
@@ -382,6 +418,11 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
         payment.status = "refunded"
         _signaler(s, payment, payment.kind, "remboursé", "lomi indique un remboursement.")
         return "refunded"
+    if lecture.get("ambigu") is True:
+        # Plusieurs transactions `completed` pour notre session : aucune n'est choisie.
+        return _indetermine(s, payment, ["plusieurs transactions completed"], now,
+                            constat="lomi montre plusieurs transactions completed pour la même "
+                                    "session (double paiement possible)")
     if statut != "completed":
         if statut != "pending":
             _avertir(payment, "statut", now, "Paiement %s : statut lomi %r, aucune activation",
@@ -393,18 +434,26 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
         # Ligne inexploitable (jamais pour une ligne ouverte par `demarrer`).
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Ligne de paiement sans référence ou sans montant : impossible à vérifier")
-    # Montant net (`amount`) ou brut (`gross_amount`) : l'un des deux doit être le nôtre.
-    montants = [m for m in (lecture.get("montant"), lecture.get("montant_brut"))
-                if type(m) is int and m != 0]
+    # Confirmé sur le sandbox (27/10/2026) : le client paie les frais en plus. Le net
+    # (`montant_net`, exact ; à défaut `montant`) est ce que Wapy reçoit, notre prix à
+    # l'arrondi près (9 900.02 pour 9 900) : 1 XOF de tolérance. Le brut
+    # (`montant_brut`) n'est le nôtre que si lomi ne prend pas de frais.
+    net = _montant_lu(lecture["montant_net"] if "montant_net" in lecture else lecture.get("montant"))
+    brut = _montant_lu(lecture.get("montant_brut"))
+    montants = [m for m in (net, brut) if m is not None]
     # Rattachement de la transaction à la ligne : notre référence (métadonnée de la
-    # transaction) ou notre session (portée par la transaction). Une session n'est
-    # comparée que si la ligne en a une.
+    # transaction) ou notre session (portée par la transaction : confirmé sur le
+    # sandbox, c'est elle qui lie). Une session n'est comparée que si la ligne en a une.
     ref_lue = isinstance(ref, str) and ref != ""
     sess_lue = isinstance(sess, str) and sess != "" and bool(payment.provider_session_id)
+    # Environnement de la TRANSACTION (absent : seule la règle de la ligne vaut).
+    env_tx = lecture.get("environnement")
+    env_tx = env_tx.strip().lower() if isinstance(env_tx, str) else ""
     absents = [nom for nom, present in (
         ("référence ou session", ref_lue or sess_lue),
         ("montant", bool(montants)),
         ("devise", isinstance(devise, str) and devise != ""),
+        (f"environnement reconnu (lu « {telegram._echapper(env_tx[:20])} »)", not env_tx or env_tx in _ENV_CONNUS),
     ) if not present]
     if absents:
         return _indetermine(s, payment, absents, now)
@@ -412,13 +461,21 @@ def traiter_lecture(s, payment, lecture: dict, now: "datetime | None" = None,
     ecarts = []
     if devise != "XOF":
         ecarts.append(f"devise lue {telegram._echapper(devise)}")
-    if payment.amount not in montants:
+    if not ((net is not None and abs(net - payment.amount) <= 1) or brut == payment.amount):
         lus = " / ".join(_lisible(m) for m in montants)
         ecarts.append(f"montant lu {lus} au lieu de {_lisible(payment.amount)}")
     if ref_lue and ref != payment.wapy_ref:
         ecarts.append("référence différente")
     if sess_lue and sess != payment.provider_session_id:
         ecarts.append("session différente")
+    ref_session = lecture.get("ref_session")
+    if isinstance(ref_session, str) and ref_session and ref_session != payment.wapy_ref:
+        ecarts.append("référence de la session différente")
+    attendus = _ENV_TRANSACTION.get(lomi.environnement(), ())
+    if env_tx and env_tx not in attendus:
+        # Une transaction de test n'active jamais en live, ni l'inverse.
+        ecarts.append(f"environnement de la transaction « {telegram._echapper(env_tx)} » "
+                      f"au lieu de « {telegram._echapper(lomi.environnement())} »")
     if ecarts:
         return _refuser(s, payment, payment.kind, "anomalie",
                         "Paiement lu chez lomi non conforme : " + ", ".join(ecarts))
@@ -707,8 +764,9 @@ def _rattraper_ligne(s, ident, now, lire) -> "str | None":
     if not environnement_conforme(payment):
         return None  # autre environnement (C1) : jamais relue ni changée
     vieille = payment.created_at is not None and now - payment.created_at >= RATTRAPAGE_EXPIRATION
-    # Relecture vérifiée (I2) : la transaction connue de la ligne, sinon la session,
-    # lue seulement pour y trouver la transaction ; la décision vient de celle-ci.
+    # Relecture vérifiée (I2) : la transaction connue de la ligne, sinon la session
+    # puis sa transaction, cherchée dans la liste des transactions (confirmé sur le
+    # sandbox, 27/10/2026 : la session ne la donne pas) ; la décision vient de celle-ci.
     sess, tx = payment.provider_session_id or "", payment.provider_tx_id or ""
     if not sess and not tx:
         # Création jamais aboutie chez lomi : rien à relire. Elle attend 24 h, puis expire.

@@ -305,7 +305,7 @@ def test_ligne_transitoire_n_est_jamais_ecrite(sf):
 
 @pytest.mark.parametrize("champ, valeur", [
     ("montant", 100),
-    ("montant", 28899),
+    ("montant", 28898),  # 1 XOF d'écart est toléré (arrondi des frais lomi) : 2 ne l'est pas
     ("montant", -28900),
 ])
 def test_lecture_montant_different_est_anomalie(sf, alertes, champ, valeur):
@@ -812,3 +812,168 @@ def test_demarrer_refuse_un_sixieme_paiement_en_cours(sf_fichier, monkeypatch):
     # L'autre établissement n'est pas concerné.
     assert paiement.demarrer(s, autre, "subscription", "pro", [], 24900, "Abonnement Wapy Pro",
                              "https://wapy.pro")["checkout_url"] == "https://checkout.lomi/cs_n"
+
+
+# --- Formats confirmés sur le sandbox (27/10/2026) ----------------------------------
+
+import lomi_reel as reel  # noqa: E402  (module voisin, non collecté)
+
+
+def _ligne_reelle(s, t):
+    """Le paiement n°12 du sandbox : Starter à 9 900 XOF, notre référence et notre session."""
+    p = _paiement(s, t, "subscription", plan="essentiel")
+    assert p.amount == reel.PRIX
+    p.wapy_ref, p.provider_session_id, p.environnement = reel.REF, reel.SESSION_ID, "sandbox"
+    s.commit()
+    return p
+
+
+def _lecture_reelle(**k):
+    """Ce que `lomi.lire_paiement_verifie` rend pour la transaction réelle."""
+    lu = {"statut": "completed", "montant": 9900, "montant_net": 9900.02, "montant_brut": 10359,
+          "devise": "XOF", "ref": "", "session_id": reel.SESSION_ID, "tx_id": reel.TX_ID,
+          "environnement": "test", "ref_session": reel.REF, "statut_session": "completed",
+          "source": "transaction"}
+    lu.update(k)
+    return lu
+
+
+def test_reel_lecture_de_la_vraie_transaction_active(sf, monkeypatch, alertes):
+    # Bout en bout de la normalisation : la vraie réponse de lomi, lue par le vrai client.
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec_x")
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+
+    class _R:
+        status_code = 200
+
+        def json(self):
+            return reel.copie(reel.TRANSACTION)
+
+    monkeypatch.setattr(lomi.requests, "get", lambda url, **k: _R())
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = lomi.lire_paiement_verifie(tx_id=reel.TX_ID)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "completed"
+    assert p.provider_tx_id == reel.TX_ID
+    sub = s.get(models.Subscription, t.id)
+    assert (sub.status, sub.plan) == ("active", "essentiel")
+    assert _envoyer(s, alertes) == []
+
+
+@pytest.mark.parametrize("net, brut, issue", [
+    (9900.02, 10359, "completed"),   # valeurs réelles : net à 0,02 près, le client a payé les frais
+    (9899, 10359, "completed"),      # 1 XOF d'écart : toléré
+    (9901.0, 10359, "completed"),
+    (0, 9900, "completed"),          # lomi sans frais : le brut est notre prix
+    (9900, 9900, "completed"),
+    (9000, 9100, "anomalie"),        # présent et différent des deux
+    (9898.9, 10359, "anomalie"),     # plus d'1 XOF d'écart
+    (9000, 0, "anomalie"),
+    (0, 10359, "anomalie"),
+    (0, 0, "indetermine"),           # absent
+])
+def test_reel_montant_net_a_un_xof_pres_ou_brut_egal(sf, alertes, net, brut, issue):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = _lecture_reelle(montant=int(net + 0.5) if net else 0, montant_net=net, montant_brut=brut)
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == issue
+    assert (s.get(models.Subscription, t.id).status == "active") is (issue == "completed")
+    textes = _envoyer(s, alertes)
+    if issue == "completed":
+        assert textes == []
+    else:
+        assert len(textes) == 1 and "9900 XOF" in textes[0]
+    if issue == "anomalie":
+        assert "montant lu" in textes[0]
+
+
+def test_reel_montant_net_seul_sans_montant_net_exact(sf, alertes):
+    # Lecture sans `montant_net` (relecture d'avant le correctif) : `montant` en tient lieu.
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = _lecture_reelle(montant=9899, montant_brut=0)
+    del lu["montant_net"]
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "completed"
+
+
+@pytest.mark.parametrize("champ, valeur", [("montant_net", True), ("montant_net", "9900"),
+                                           ("montant_net", float("nan")), ("montant_brut", "10359")])
+def test_reel_montant_illisible_jamais_conforme(sf, alertes, champ, valeur):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = _lecture_reelle(montant=0, montant_net=0, montant_brut=0)
+    lu[champ] = valeur
+    assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "indetermine"
+
+
+def test_reel_liaison_par_la_session_de_la_transaction(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    # Autre session : la transaction n'est pas la nôtre.
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(session_id="cs_autre"), MAINTENANT) == "anomalie"
+    q = _paiement(s, t, "subscription", plan="essentiel")
+    q.provider_session_id = "cs_q"
+    s.commit()
+    # Ni référence ni session lues : rien ne rattache la transaction.
+    assert paiement.traiter_lecture(s, q, _lecture_reelle(session_id="", ref_session=""), MAINTENANT) == "indetermine"
+    assert s.get(models.Subscription, t.id).status == "trial"
+
+
+def test_reel_reference_de_la_session_differente_est_anomalie(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(ref_session="autre_ref"), MAINTENANT) == "anomalie"
+    assert s.get(models.Subscription, t.id).status == "trial"
+    assert len(_envoyer(s, alertes)) == 1 and "session" in alertes[0]
+
+
+def _live(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec_x")
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.example")
+
+
+@pytest.mark.parametrize("courant, env_tx, issue", [
+    ("sandbox", "test", "completed"), ("sandbox", "sandbox", "completed"), ("sandbox", "TEST", "completed"),
+    ("sandbox", "", "completed"),                       # absent : seule la règle de la ligne vaut
+    ("sandbox", "live", "anomalie"), ("sandbox", "production", "anomalie"),  # live en sandbox
+    ("live", "test", "anomalie"), ("live", "sandbox", "anomalie"),           # test en live : jamais
+    ("live", "live", "completed"), ("live", "production", "completed"),
+    ("sandbox", "staging", "indetermine"), ("live", "staging", "indetermine"),  # inconnu
+])
+def test_reel_environnement_de_la_transaction(sf, alertes, monkeypatch, courant, env_tx, issue):
+    if courant == "live":
+        _live(monkeypatch)
+    else:
+        monkeypatch.setenv("LOMI_ENV", "sandbox")
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    assert paiement.traiter_lecture(s, p, _lecture_reelle(environnement=env_tx), MAINTENANT) == issue
+    assert (s.get(models.Subscription, t.id).status == "active") is (issue == "completed")
+    textes = _envoyer(s, alertes)
+    assert len(textes) == (0 if issue == "completed" else 1)
+    if issue != "completed":
+        assert "environnement" in textes[0]
+
+
+def test_reel_plusieurs_transactions_completed_indetermine_et_alerte_une_fois(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="trial", plan="")
+    p = _ligne_reelle(s, t)
+    lu = {"statut": "inconnu", "ambigu": True, "montant": 0, "montant_brut": 0, "devise": "", "ref": "",
+          "tx_id": "", "session_id": "", "statut_session": "completed", "source": "transactions"}
+    for _ in range(3):
+        assert paiement.traiter_lecture(s, p, lu, MAINTENANT) == "indetermine"
+        assert p.status == "pending" and p.provider_tx_id is None
+    textes = _envoyer(s, alertes)
+    assert len(textes) == 1 and "plusieurs transactions" in textes[0]
+    assert s.get(models.Subscription, t.id).status == "trial"

@@ -806,7 +806,7 @@ def test_webhook_montant_different_anomalie_et_alerte_apres_commit(sf, client, l
         return True
 
     monkeypatch.setattr(paiement.telegram, "envoyer", envoyer)
-    lomi_lu.reponse = _lecture(p, montant=p.amount - 1)
+    lomi_lu.reponse = _lecture(p, montant=p.amount - 2)  # 1 XOF d'écart est toléré (arrondi des frais)
     r = _envoyer(client, _enveloppe(ref=p.wapy_ref))
     assert r.status_code == 200
     assert len(vus) == 1
@@ -1084,8 +1084,12 @@ def test_webhook_session_completed_sans_transaction_n_active_pas(sf, client, mon
     p = _paiement(s, t, session_id="cs_1")
     monkeypatch.setattr(lomi, "lire_paiement", lambda **k: (_ for _ in ()).throw(
         AssertionError("lire_paiement ne doit plus servir au webhook")))
-    reponses = {"/checkout-sessions/cs_1": {"id": "cs_1", "status": "completed", "amount": p.amount,
-                                            "currency_code": "XOF", "metadata": {"wapy_ref": p.wapy_ref}}}
+    # Formats confirmés sur le sandbox (27/10/2026) : la session ne donne pas sa
+    # transaction ; celle-ci est cherchée dans la liste, par metadata.checkoutSessionId.
+    reponses = {"/checkout-sessions/cs_1": {"checkout_session_id": "cs_1", "status": "completed",
+                                            "amount": p.amount, "currency_code": "XOF",
+                                            "metadata": {"wapy_ref": p.wapy_ref}},
+                "/transactions": {"object": "list", "data": [], "has_more": False, "next_cursor": None}}
     vus = []
 
     def get(url, **kw):
@@ -1096,16 +1100,16 @@ def test_webhook_session_completed_sans_transaction_n_active_pas(sf, client, mon
     monkeypatch.setattr(requests, "get", get)
     corps = _corps(_enveloppe(ref=p.wapy_ref, tx_id="", session_id="cs_1"))
     assert _poster(client, corps).status_code == 500
-    assert vus == ["/checkout-sessions/cs_1"]
+    assert vus == ["/checkout-sessions/cs_1", "/transactions"]
     _rien_n_a_bouge(sf, p, t)
-    # La session porte enfin sa transaction, `held` : toujours rien d'activé.
-    reponses["/checkout-sessions/cs_1"]["transaction_id"] = "tx_7"
-    reponses["/transactions/tx_7"] = {"transaction_id": "tx_7", "status": "held", "amount": p.amount,
-                                      "currency_code": "XOF", "metadata": {"wapy_ref": p.wapy_ref}}
+    # La liste montre enfin la transaction de la session, `held` : toujours rien d'activé.
+    tx = {"transaction_id": "tx_7", "status": "held", "net_amount": p.amount, "gross_amount": p.amount + 459,
+          "currency_code": "XOF", "environment": "test", "metadata": {"checkoutSessionId": "cs_1"}}
+    reponses["/transactions"]["data"] = [tx]
     assert _poster(client, corps).status_code == 500
     _rien_n_a_bouge(sf, p, t)
     # Transaction `completed` conforme : activation, transaction notée.
-    reponses["/transactions/tx_7"]["status"] = "completed"
+    tx["status"] = "completed"
     assert _poster(client, corps).status_code == 200
     v = sf()
     assert (v.get(models.Payment, p.id).status, v.get(models.Payment, p.id).provider_tx_id) == ("completed", "tx_7")
@@ -1191,3 +1195,187 @@ def test_webhook_horodatage_dans_les_24_h_accepte(sf, client, lomi_lu):
     assert _poster(client, corps, horodatage=_maintenant(-301)).status_code == 200
     assert _poster(client, corps, horodatage=_maintenant(-86000)).status_code == 200
     assert sf().get(models.Payment, p.id).status == "completed"
+
+
+# --- Formats confirmés sur le sandbox (27/10/2026) : la ligne retrouvée par la transaction ---
+
+import lomi_reel as reel  # noqa: E402  (module voisin, non collecté)
+
+
+def _ligne_reelle(s, t, **k):
+    """Le paiement n°12 du sandbox : Starter, notre référence et notre session, aucune transaction."""
+    p = _paiement(s, t, plan="essentiel", session_id=reel.SESSION_ID, **k)
+    assert p.amount == reel.PRIX
+    p.wapy_ref = reel.REF
+    s.commit()
+    return p
+
+
+def _enveloppe_reelle(event_id="evt_reel", data=None, event="PAYMENT_SUCCEEDED"):
+    """Livraison observée : la transaction seule (ni `wapy_ref` ni session lisibles), et
+    `lomi_environment` à « production » pour une transaction de test (non fiable)."""
+    return {"id": event_id, "event": event, "timestamp": _maintenant(), "lomi_environment": "production",
+            "data": reel.copie(reel.TRANSACTION) if data is None else data}
+
+
+@pytest.fixture
+def lomi_get(monkeypatch):
+    """Vrai `lire_paiement_verifie`, faux GET : `reponses` par chemin (dict, _Rep ou exception)."""
+    etat = {"reponses": {f"/transactions/{reel.TX_ID}": reel.copie(reel.TRANSACTION)}, "vus": []}
+
+    def get(url, **kw):
+        chemin = url[len(lomi.SANDBOX_BASE):]
+        etat["vus"].append(chemin)
+        r = etat["reponses"][chemin]
+        if isinstance(r, Exception):
+            raise r
+        return r if isinstance(r, _Rep) else _Rep(r)
+
+    monkeypatch.setattr(requests, "get", get)
+    return etat
+
+
+@pytest.mark.parametrize("data", ["reelle", "transaction_id_seul"])
+def test_webhook_reel_transaction_seule_retrouve_la_ligne_et_active_une_fois(sf, client, lomi_get, alertes, data):
+    s = sf()
+    fin = datetime.utcnow() + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="essentiel", fin=fin)
+    p = _ligne_reelle(s, t)
+    env = _enveloppe_reelle(data={"transaction_id": reel.TX_ID} if data == "transaction_id_seul" else None)
+    assert lomi.extraire_identifiants(env)["ref"] == "" and lomi.extraire_identifiants(env)["session_id"] == ""
+    corps = _corps(env)
+    r = _poster(client, corps)
+    assert r.status_code == 200 and r.json() == {"received": True}
+    # Une seule relecture : celle qui a retrouvé la ligne sert aussi à décider.
+    assert lomi_get["vus"] == [f"/transactions/{reel.TX_ID}"]
+    v = sf()
+    pay = v.get(models.Payment, p.id)
+    assert (pay.status, pay.provider_tx_id) == ("completed", reel.TX_ID)
+    sub = v.get(models.Subscription, t.id)
+    assert (sub.status, sub.plan, sub.current_period_end) == ("active", "essentiel", fin + PERIODE)
+    assert v.get(models.WebhookEvent, "evt_reel") is not None
+    v.close()
+    assert alertes == []
+    # Rejeu de la même livraison : dédoublonné par l'id d'événement, sans relecture.
+    for _ in range(3):
+        assert _poster(client, corps).status_code == 200
+    assert len(lomi_get["vus"]) == 1
+    # La même transaction sous un nouvel id d'événement : ligne déjà tranchée, rien de réappliqué.
+    assert _envoyer(client, _enveloppe_reelle(event_id="evt_reel_2")).status_code == 200
+    v = sf()
+    assert v.get(models.Subscription, t.id).current_period_end == fin + PERIODE
+    assert v.get(models.WebhookEvent, "evt_reel_2") is not None
+    assert alertes == []
+
+
+@pytest.mark.parametrize("panne", [requests.Timeout("lent"), _Rep({}, 503)])
+def test_webhook_reel_lecture_de_la_transaction_impossible_500_et_alerte(sf, client, lomi_get, alertes, panne):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = panne
+    corps = _corps(_enveloppe_reelle())
+    assert _poster(client, corps).status_code == 500  # lomi rejouera
+    _rien_n_a_bouge(sf, p, t)
+    # I1 : le client a peut-être payé, l'opérateur est prévenu tout de suite (une fois par jour).
+    assert len(alertes) == 1 and "non conclu" in alertes[0] and reel.TX_ID in alertes[0]
+    assert CLE not in alertes[0] and WHSEC not in alertes[0] and "Chez Awa" not in alertes[0]
+    assert _poster(client, corps).status_code == 500
+    assert len(alertes) == 1
+    # lomi rejoue, la relecture répond : activation.
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = reel.copie(reel.TRANSACTION)
+    assert _poster(client, corps).status_code == 200
+    assert sf().get(models.Payment, p.id).status == "completed"
+
+
+@pytest.mark.parametrize("cas", ["session_inconnue", "sans_session", "ligne_geniuspay"])
+def test_webhook_reel_transaction_d_une_session_inconnue_200_non_rapproche(sf, client, lomi_get, alertes, cas):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    tx = reel.transaction(session="cs_d_un_autre_compte")
+    if cas == "sans_session":
+        tx["metadata"] = {}
+    elif cas == "ligne_geniuspay":
+        # Seule une ligne lomi peut être retrouvée par sa session.
+        tx = reel.transaction(session="cs_gp")
+        s.add(models.Payment(tenant_id=t.id, provider="geniuspay", reference="GP-9", provider_session_id="cs_gp",
+                             amount=9900, status="pending"))
+        s.commit()
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = tx
+    r = _envoyer(client, _enveloppe_reelle())
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert lomi_get["vus"] == [f"/transactions/{reel.TX_ID}"]
+    _rien_n_a_bouge(sf, p, t)  # rien d'activé, événement non noté
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+    # Identifiant manquant : « absent », jamais un « ? » trompeur.
+    assert "Réf. : absent · session : absent" in alertes[0] and "?" not in alertes[0]
+    assert reel.TX_ID in alertes[0]
+
+
+def test_webhook_reel_reference_contradictoire_jamais_rapprochee(sf, client, lomi_get, alertes):
+    # Le corps signé cite une autre référence que celle de la ligne trouvée par la session.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    data = reel.copie(reel.TRANSACTION)
+    data["metadata"]["wapy_ref"] = "une_autre_reference"
+    assert _envoyer(client, _enveloppe_reelle(data=data)).status_code == 200
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+
+
+def test_webhook_reel_transaction_devinee_jamais_relue_pour_retrouver_la_ligne(sf, client, lomi_get, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    devinee = _enveloppe_reelle(data={"id": reel.TX_ID})  # objet sans marqueur : rien n'est certain
+    assert _envoyer(client, devinee).status_code == 200
+    assert lomi_get["vus"] == []
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+
+
+def test_webhook_reel_echec_signale_inchange(sf, client, lomi_get, alertes):
+    # PAYMENT_FAILED : comportement inchangé (aucune relecture, non rapproché, 200).
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    assert _envoyer(client, _enveloppe_reelle(event="PAYMENT_FAILED")).status_code == 200
+    assert lomi_get["vus"] == []
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+
+
+@pytest.mark.parametrize("modif, issue", [({"environment": "live"}, "anomalie"),
+                                          ({"net_amount": 9000, "gross_amount": 9100}, "anomalie"),
+                                          ({"currency_code": "EUR"}, "anomalie")])
+def test_webhook_reel_ligne_retrouvee_mais_transaction_non_conforme(sf, client, lomi_get, alertes, modif, issue):
+    # Liaison, montant, devise et environnement vérifiés par `traiter_lecture`, comme d'habitude.
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t)
+    lomi_get["reponses"][f"/transactions/{reel.TX_ID}"] = reel.transaction(**modif)
+    assert _envoyer(client, _enveloppe_reelle()).status_code == 200
+    assert lomi_get["vus"] == [f"/transactions/{reel.TX_ID}"]
+    v = sf()
+    assert v.get(models.Payment, p.id).status == issue
+    assert v.get(models.Subscription, t.id).status == "trial"
+    assert v.get(models.WebhookEvent, "evt_reel") is not None
+    assert len(alertes) == 1 and "anomalie" in alertes[0]
+
+
+def test_webhook_reel_ligne_retrouvee_d_un_autre_environnement_ignoree(sf, client, lomi_get, alertes, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    p = _ligne_reelle(s, t, environnement="live")
+    assert _envoyer(client, _enveloppe_reelle()).status_code == 200
+    _rien_n_a_bouge(sf, p, t)
+    assert len(alertes) == 1 and "environnement" in alertes[0]
+
+
+def test_webhook_alerte_non_rapproche_dit_absent(sf, client, lomi_lu, alertes):
+    r = _envoyer(client, _enveloppe(ref="ref_inconnue", tx_id="", session_id=""))
+    assert r.status_code == 200 and lomi_lu.appels == []
+    assert len(alertes) == 1 and "non rapproché" in alertes[0]
+    assert "session : absent · transaction : absent" in alertes[0] and "?" not in alertes[0]

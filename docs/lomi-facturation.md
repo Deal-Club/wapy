@@ -72,30 +72,73 @@ Réponses, et ce que lomi en fait :
 | 500 | Relecture impossible ; relecture non concluante (transaction pas encore `completed`, `held`, statut inconnu, relecture incomplète) ; ligne tenue ailleurs ; enregistrement en conflit. | Oui : rien n'a été noté. Le rattrapage relit aussi la ligne. Sauf pour `pending`, l'opérateur est alerté tout de suite. |
 | 503 | lomi non configuré côté Wapy (clé, secret ou mode). | Oui, jusqu'à correction du `.env`. |
 
-## Points non confirmés par la documentation de lomi
+## Formats confirmés sur le sandbox, 27/10/2026
 
-Chacun porte un commentaire `# À confirmer sur le sandbox` dans le code. À
-vérifier sur le sandbox avant tout usage live :
+Vus sur le premier paiement réel (MTN, 9 900 XOF, établissement de test). Ils
+priment sur la documentation de lomi ; les réponses complètes (sans données
+personnelles) servent de fixtures dans `tests/saas/lomi_reel.py`. Le code les
+marque `# Confirmé sur le sandbox (27/10/2026)`.
 
-1. **Relecture** (`lire_paiement_verifie` dans `saas/lomi.py`) : chemins
-   `/checkout-sessions/{id}` et `/transactions/{id}` ; champ de la session qui
-   donne sa transaction (`transaction_id`, `transaction.id` ou `transactions`) ;
-   champs de la transaction (`status` ou `transaction_status`, `amount`,
-   `gross_amount`, `currency_code`, `checkout_session_id`, `metadata.wapy_ref`) ;
-   correspondance des statuts (table `_STATUTS`).
-2. **Emplacement des identifiants dans l'événement `PAYMENT_SUCCEEDED`** : id de
-   session, id de transaction, et métadonnée `wapy_ref`. Où ajuster :
-   `extraire_identifiants` dans `saas/lomi.py`.
-3. **Adresse live et préfixe de clé** : `LOMI_API_BASE`, et le préfixe des clés live.
+- **Création** `POST /checkout-sessions` (201) : l'identifiant est
+  `checkout_session_id` (et non `id`), avec `checkout_url`, `amount`,
+  `currency_code`, `expires_at`, `environment` (« test »).
+- **Session** `GET /checkout-sessions/{checkout_session_id}` (200) : `status`
+  (« completed »), `amount`, `currency_code`, notre `metadata.wapy_ref`. **Aucun
+  identifiant de transaction.** La session reste une simple vérification
+  (existence, référence) : elle ne prouve jamais un paiement.
+- **Transaction** `GET /transactions/{transaction_id}` (200) : `transaction_id`,
+  `status` (« completed »), `currency_code`, `environment` (« test » en sandbox),
+  `gross_amount`, `net_amount`, `fee_amount`. **Ni `amount` ni `wapy_ref`.** Le
+  lien vers notre ligne est `metadata.checkoutSessionId`, égal à
+  `payments.provider_session_id`.
+- **Frais à la charge du client** : `gross_amount` = prix + frais lomi (10 359
+  pour 9 900) ; `net_amount` = ce que Wapy reçoit, notre prix à l'arrondi près
+  (9 900.02). Wapy accepte le net à 1 XOF près, ou un brut égal au prix (lomi sans
+  frais). Tout autre montant : `anomalie`.
+- **Liste** `GET /transactions?limit=N` (200) : `{"object": "list", "data": [...],
+  "has_more": ..., "next_cursor": ..., "limit": N}`. Les filtres de session
+  (`checkout_session_id`, `checkoutSessionId`, `session_id`) sont ignorés par
+  lomi : Wapy filtre lui-même sur `metadata.checkoutSessionId`. Relecture par
+  session (rattrapage, ou webhook sans transaction) : la session, puis au plus
+  3 pages de 50 transactions ; priorité completed > held > pending > autres ;
+  deux transactions `completed` pour une session : rien n'est activé, alerte
+  « relecture incomplète » ; aucune : la ligne reste en attente.
+- **Webhook** `PAYMENT_SUCCEEDED` : un `id` d'enveloppe et l'identifiant de
+  transaction, mais ni notre `wapy_ref` ni de session lisibles. Wapy relit alors
+  la transaction et retrouve la ligne par `metadata.checkoutSessionId` (une seule
+  relecture, qui sert aussi à décider).
+- **Environnement** : `lomi_environment` de l'enveloppe vaut « production » pour
+  une transaction de test. Ce champ n'est **pas fiable** : seulement journalisé.
+  La vérité est `environment` de la transaction relue : « test » ou « sandbox »
+  attendu avec `LOMI_ENV=sandbox`, « live » ou « production » avec
+  `LOMI_ENV=live` ; l'autre famille donne `anomalie` (une transaction de test
+  n'active jamais en live, ni l'inverse) ; une valeur inconnue, `relecture
+  incomplète`.
+
+## Points encore non confirmés
+
+Chacun porte un commentaire `# À confirmer` dans le code. À vérifier avant tout
+usage live :
+
+1. **Adresse live et préfixe de clé** : `LOMI_API_BASE`, et le préfixe des clés live.
    Où ajuster : la variable `LOMI_API_BASE` du `.env` (aucun code), et
    `PREFIXE_CLE_TEST` dans `saas/lomi.py` si le préfixe des clés de test diffère.
-4. **`lomi_environment` de l'enveloppe** : valeurs lues `sandbox`/`test` et
-   `production`/`live`. Une contradiction avec `LOMI_ENV` est seulement
-   journalisée. Où ajuster : `environnement_annonce` dans `saas/lomi.py`.
+2. **Valeurs d'environnement en live** : `environment` d'une transaction live
+   (supposé « live » ou « production »). Où ajuster : `_ENV_TRANSACTION` dans
+   `saas/paiement.py`.
+3. **Sessions abandonnées** : statut d'une session jamais payée ou expirée, et
+   statuts autres que « completed » (table `_STATUTS` de `saas/lomi.py`).
+4. **Pagination de la liste** : nom du paramètre de page suivante (supposé
+   `cursor`, valeur de `next_cursor`) et ordre de la liste (plus récentes
+   d'abord, supposé). Où ajuster : `_transactions_de_session` dans `saas/lomi.py`.
+   Si la transaction n'est pas dans les 3 premières pages, la ligne reste en
+   attente (alerte quotidienne après 24 h).
+5. **Emplacement exact des champs du webhook** dans `data` : où ajuster,
+   `extraire_identifiants` dans `saas/lomi.py`.
 
-Une fois les vraies réponses vues, consigner les chemins et champs constatés,
-ajouter un test avec la réponse réelle (sans clé), et retirer le commentaire
-« À confirmer » du point vérifié.
+Une fois la vraie réponse vue, consigner le format constaté, ajouter un test avec
+la réponse réelle (sans clé ni donnée personnelle), et remplacer le commentaire
+« À confirmer » par « Confirmé sur le sandbox ».
 
 ## Mise en service, étape par étape
 
@@ -117,7 +160,7 @@ ajouter un test avec la réponse réelle (sans clé), et retirer le commentaire
 5. Retour après le test : `BILLING_PROVIDER=geniuspay`, `LOMI_SANDBOX_TENANTS=`
    vide, `docker compose up -d api`. Garder les clés sandbox tant que des lignes
    sandbox sont en attente (voir étape 7).
-6. Vérifier les quatre points non confirmés ci-dessus et ajuster le code si
+6. Vérifier les points encore non confirmés ci-dessus et ajuster le code si
    besoin. Relancer la suite de tests.
 7. Seulement ensuite : clés live, `LOMI_ENV=live`, `LOMI_API_BASE=https://...`,
    nouveau `whsec_...` si lomi en fournit un pour le live, puis
@@ -136,11 +179,11 @@ ajouter un test avec la réponse réelle (sans clé), et retirer le commentaire
 
 | Alerte | Quoi faire |
 |---|---|
-| Paiement lomi non rapproché | Le webhook ne correspond à aucune ligne Wapy. Chercher le paiement dans lomi ; si c'est un client, activer à la main. |
-| Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable). Le client a peut-être payé. Une alerte par paiement et par jour. Vérifier dans lomi. |
-| Paiement à vérifier : anomalie | Montant, devise, référence ou session différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
+| Paiement lomi non rapproché | Le webhook ne correspond à aucune ligne Wapy, même après relecture de sa transaction (session inconnue). Un identifiant manquant s'affiche « absent ». Chercher le paiement dans lomi ; si c'est un client, activer à la main. |
+| Paiement lomi : succès signé non conclu | lomi annonce un succès mais la relecture échoue ou ne conclut pas (`held`, statut inconnu, relecture incomplète, lomi injoignable, y compris la relecture de la transaction qui sert à retrouver la ligne). Le client a peut-être payé. Une alerte par paiement (ou par transaction) et par jour. Vérifier dans lomi. |
+| Paiement à vérifier : anomalie | Montant (net à plus d'1 XOF du prix et brut différent), devise, référence, session, référence de la session ou environnement de la transaction différents ; plan actuel déjà égal ou supérieur ; aucun abonnement actif ; plan inconnu. Rien n'est appliqué : rembourser ou créditer à la main. |
 | Paiement à vérifier : deja_inclus | Option déjà incluse dans la formule du client. Rembourser, ou créditer. |
-| Paiement à vérifier : relecture incomplète (indetermine) | lomi n'a pas donné la référence ou la session, le montant ou la devise de la transaction. La ligne reste en attente et est relue ; si l'alerte persiste, regarder le paiement chez lomi. Peut signaler un champ à corriger dans `lire_paiement_verifie`. |
+| Paiement à vérifier : relecture incomplète (indetermine) | lomi n'a pas donné la référence ou la session, le montant ou la devise de la transaction, ou un environnement inconnu ; ou lomi montre plusieurs transactions `completed` pour la même session (double paiement possible : vérifier et rembourser). La ligne reste en attente et est relue ; si l'alerte persiste, regarder le paiement chez lomi. Peut signaler un champ à corriger dans `lire_paiement_verifie`. |
 | Paiement lomi : signaux contradictoires | Succès annoncé, échec relu sur la transaction (webhook), ou ligne fermée par le rattrapage après un succès signé (« client peut-être payé »). Rien d'appliqué : vérifier dans lomi. |
 | Paiement lomi : double débit possible | Une ligne déjà traitée, une autre transaction (certaine) signalée. Vérifier dans lomi et rembourser si besoin. |
 | Paiement lomi d'un autre environnement | Ligne ouverte en sandbox lue en live (ou l'inverse, ou sans environnement). Une alerte par ligne. Vérifier dans le tableau de bord de l'environnement de la ligne, puis activer, rembourser ou clore à la main. |
@@ -157,8 +200,11 @@ ajouter un test avec la réponse réelle (sans clé), et retirer le commentaire
   arriver d'abord. Une erreur du rattrapage n'empêche pas le reste de la boucle.
 - Cadence de relecture par ligne : à chaque cycle la première heure, puis toutes les
   5 minutes jusqu'à 24 h, puis toutes les heures.
-- Seule la transaction décide. Une session seule ne ferme jamais une ligne, sauf
-  une session expirée sans aucune transaction connue, au-delà de 2 h.
+- Seule la transaction décide. Une ligne sans transaction connue est relue par sa
+  session (existence, référence) puis par la liste des transactions (jusqu'à
+  4 appels à lomi par ligne et par cycle). Une session seule ne ferme jamais une
+  ligne, sauf une session expirée sans aucune transaction trouvée, au-delà de 2 h ;
+  elle n'active jamais.
 - Une ligne sans identifiant lomi (création jamais aboutie) expire à 24 h, sans
   relecture.
 - Au-delà de 24 h, une transaction encore `pending` expire la ligne. Un paiement
