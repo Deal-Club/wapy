@@ -1,4 +1,4 @@
-"""Abonnement des établissements à Wapy (facturation opérateur via GeniusPay).
+"""Abonnement des établissements à Wapy (facturation opérateur via lomi, GeniusPay en secours).
 
 - Essai gratuit de 30 jours à l'inscription (tout inclus) -> puis coupure si non payé.
 - Plans à fonctionnalités + add-ons à la carte (le prix s'ajoute, le service se
@@ -8,7 +8,12 @@
 C'est WAPY (l'opérateur) qui encaisse, avec SES clés GeniusPay (variables d'env,
 un seul compte marchand). Rien à voir avec un encaissement des clients finaux.
 """
+import logging
 import os
+
+from saas import lomi
+
+logger = logging.getLogger("wapy.saas")
 
 PERIOD_DAYS = 30
 TRIAL_DAYS = 30
@@ -243,9 +248,79 @@ def operator_webhook_secret() -> str:
     return os.environ.get("GENIUSPAY_WEBHOOK_SECRET", "").strip()
 
 
-def billing_enabled() -> bool:
+FOURNISSEURS = ("lomi", "geniuspay")
+# Mauvaises configurations déjà journalisées : une fois par processus, pas à
+# chaque affichage du tableau de bord.
+_DEJA_SIGNALE: set = set()
+
+
+def _signaler_une_fois(cle: str, message: str, *args) -> None:
+    if cle not in _DEJA_SIGNALE:
+        _DEJA_SIGNALE.add(cle)
+        logger.warning(message, *args)
+
+
+def provider_actif() -> str:
+    """Fournisseur des nouveaux paiements : `BILLING_PROVIDER` s'il est valide,
+    sinon lomi seulement en LIVE avec des clés cohérentes, GeniusPay à défaut.
+
+    Des clés de sandbox ne rendent jamais lomi actif d'elles-mêmes : la sandbox
+    n'encaisse rien, un client réel y serait activé sans avoir payé.
+    Bascule manuelle uniquement : jamais de changement automatique de fournisseur.
+    """
+    choix = os.environ.get("BILLING_PROVIDER", "").strip().lower()
+    if choix in FOURNISSEURS:
+        if choix == "lomi" and not lomi.configure():
+            _signaler_une_fois("lomi_force", "BILLING_PROVIDER=lomi mais lomi inutilisable (clé, secret de "
+                                             "webhook ou LOMI_ENV) : paiements refusés jusqu'à correction")
+        return choix
+    if choix:
+        _signaler_une_fois("provider", "BILLING_PROVIDER inconnu (%r) : choix par défaut", choix[:20])
+    if lomi.configure() and lomi.environnement() == "live":
+        return "lomi"
+    if (os.environ.get("LOMI_SECRET_KEY", "").strip() or os.environ.get("LOMI_WEBHOOK_SECRET", "").strip()) \
+            and not lomi.configure():
+        _signaler_une_fois("lomi", "Clés lomi présentes mais configuration incohérente "
+                                   "(clé, secret de webhook ou LOMI_ENV) : facturation sur GeniusPay")
+    return "geniuspay"
+
+
+def tenants_sandbox() -> set:
+    """`LOMI_SANDBOX_TENANTS` : numéros d'établissements séparés par des virgules.
+    Une valeur qui n'est pas un nombre décimal simple est ignorée."""
+    brut = os.environ.get("LOMI_SANDBOX_TENANTS", "")
+    return {v.strip() for v in brut.split(",") if v.strip().isascii() and v.strip().isdigit()}
+
+
+def provider_pour(tenant_id) -> str:
+    """Fournisseur d'un nouveau paiement pour CET établissement.
+
+    lomi en sandbox ne vaut que pour la liste blanche `LOMI_SANDBOX_TENANTS`
+    (les essais de l'opérateur) ; tous les autres paient via GeniusPay.
+    """
+    actif = provider_actif()
+    if actif != "lomi":
+        return "geniuspay"
+    if lomi.environnement() == "live":
+        return "lomi"
+    return "lomi" if str(tenant_id) in tenants_sandbox() else "geniuspay"
+
+
+def _fournisseur_pret(fournisseur: str) -> bool:
+    if fournisseur == "lomi":
+        return lomi.configure()
     c = operator_cfg()
     return bool(c.api_key and c.api_secret)
+
+
+def billing_enabled() -> bool:
+    """Vrai si le fournisseur ACTIF a ses clés (les clés de l'autre ne comptent pas)."""
+    return _fournisseur_pret(provider_actif())
+
+
+def billing_enabled_pour(tenant_id) -> bool:
+    """Vrai si le fournisseur de CET établissement (`provider_pour`) a ses clés."""
+    return _fournisseur_pret(provider_pour(tenant_id))
 
 
 def catalogue() -> dict:

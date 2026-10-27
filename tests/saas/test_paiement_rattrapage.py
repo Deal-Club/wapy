@@ -1,0 +1,1205 @@
+"""Rattrapage des paiements lomi en attente : le filet de sécurité d'un webhook perdu."""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import requests
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+from saas import billing, health, lomi, models, paiement
+from saas.app import create_app
+from saas.db import Base, make_engine
+
+WHSEC = "whsec_lomi_essai"
+CLE = "lomi_sk_test_abc"
+MAINTENANT = datetime(2026, 10, 26, 12, 0, 0)
+PERIODE = timedelta(days=billing.PERIOD_DAYS)
+VIDE = {"actives": 0, "fermes": 0, "gardes": 0, "erreurs": 0}
+GARDE = "plus de 24 h"  # marqueur du texte de l'alerte « ligne gardée en attente »
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    monkeypatch.setenv("LOMI_SECRET_KEY", CLE)
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", WHSEC)
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+    monkeypatch.delenv("LOMI_API_BASE", raising=False)
+    monkeypatch.delenv("BILLING_PROVIDER", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def sans_reseau(monkeypatch):
+    def interdit(*a, **k):
+        raise AssertionError("appel réseau réel interdit en test")
+
+    monkeypatch.setattr(requests, "get", interdit)
+    monkeypatch.setattr(requests, "post", interdit)
+
+
+@pytest.fixture(autouse=True)
+def alertes(monkeypatch):
+    envoyees = []
+    monkeypatch.setattr(paiement.telegram, "envoyer", lambda texte, *a, **k: envoyees.append(texte) or True)
+    # Mémoires « une alerte par paiement » : vierges à chaque test (les bases de
+    # test réutilisent les mêmes identifiants), l'ordre des tests ne compte pas.
+    monkeypatch.setattr(paiement, "_INDETERMINES", set(), raising=False)
+    for memoire in ("_GARDES_SIGNALES", "_DERNIERS_ESSAIS", "_ERREURS_CONSECUTIVES",
+                    "_ERREURS_SIGNALEES", "_ERREURS_JOURNALISEES", "_AVERTIS", "_NON_CONCLUS",
+                    "_CLES_ABSENTES", "_JOURNAUX_LIMITES"):
+        monkeypatch.setattr(paiement, memoire, {}, raising=False)
+    for memoire in ("_ENV_SIGNALES", "_SUCCES_SIGNALES"):
+        monkeypatch.setattr(paiement, memoire, set(), raising=False)
+    return envoyees
+
+
+@pytest.fixture
+def sf(tmp_path):
+    # Base sur fichier : une autre session ne voit que ce qui est réellement validé.
+    eng = make_engine(f"sqlite:///{(tmp_path / 'wapy.db').as_posix()}")
+    Base.metadata.create_all(eng)
+    yield sessionmaker(bind=eng, future=True)
+    eng.dispose()
+
+
+@pytest.fixture
+def journal():
+    """Journal de `wapy.saas`, capté sur le logger lui-même (propagation coupée par app.py)."""
+    lignes = []
+    fmt = logging.Formatter("%(levelname)s %(message)s")
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lignes.append(fmt.format(record))
+
+    lg = logging.getLogger("wapy.saas")
+    h, niveau = _H(), lg.level
+    lg.addHandler(h)
+    lg.setLevel(logging.DEBUG)
+    yield lignes
+    lg.removeHandler(h)
+    lg.setLevel(niveau)
+
+
+class _Lecteur:
+    """Faux `lomi.lire_paiement_verifie` : rend `reponse` (dict, exception ou fonction), note les appels."""
+
+    def __init__(self, reponse=None):
+        self.appels = []
+        self.reponse = reponse
+
+    def __call__(self, session_id="", tx_id=""):
+        self.appels.append({"session_id": session_id, "tx_id": tx_id})
+        r = self.reponse(session_id=session_id, tx_id=tx_id) if callable(self.reponse) else self.reponse
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+# --- Données ----------------------------------------------------------------
+
+def _etablissement(s, statut="trial", plan="", addons=None, fin=None):
+    t = models.Tenant(name="Chez Awa", slug=f"chez-awa-{uuid.uuid4().hex[:6]}")
+    s.add(t)
+    s.flush()
+    s.add(models.Subscription(tenant_id=t.id, plan=plan, addons=list(addons or []),
+                              status=statut, current_period_end=fin))
+    s.commit()
+    return t
+
+
+def _paiement(s, tenant, age=timedelta(minutes=10), maintenant=MAINTENANT, kind="subscription",
+              plan="pro", addons=None, amount=None, status="pending", session_id="auto",
+              tx_id=None, provider="lomi", environnement="sandbox"):
+    if amount is None:
+        amount = billing.price_for(plan, addons) if kind == "subscription" else 5000
+    if session_id == "auto":
+        session_id = f"cs_{uuid.uuid4().hex[:10]}"
+    p = models.Payment(tenant_id=tenant.id, provider=provider, kind=kind, plan=plan,
+                       addons=list(addons or []), amount=amount, currency="XOF", status=status,
+                       wapy_ref=uuid.uuid4().hex, provider_session_id=session_id,
+                       provider_tx_id=tx_id, created_at=maintenant - age, environnement=environnement)
+    s.add(p)
+    s.commit()
+    return p
+
+
+def _lecture(p, **k):
+    # Transaction relue (I2) : rattachée à la ligne par sa métadonnée `wapy_ref` ;
+    # elle ne porte pas de session sauf mention contraire.
+    lu = {"statut": "completed", "montant": p.amount, "devise": "XOF", "ref": p.wapy_ref,
+          "tx_id": "tx_1", "source": "transaction"}
+    lu.update(k)
+    return lu
+
+
+def _en_base(sf, p):
+    v = sf()
+    try:
+        pay = v.get(models.Payment, p.id)
+        sub = v.get(models.Subscription, p.tenant_id)
+        return pay.status, pay.provider_tx_id, sub.status, sub.current_period_end
+    finally:
+        v.close()
+
+
+# --- Activation et fermeture --------------------------------------------------
+
+def test_rattrapage_active_un_paiement_perdu(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, addons=["voice"], plan="pro")
+    lire = _Lecteur(_lecture(p, tx_id="tx_9"))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    # Relu par la session de la ligne (issue de NOTRE création), comme le webhook.
+    assert lire.appels == [{"session_id": p.provider_session_id, "tx_id": ""}]
+    assert _en_base(sf, p) == ("completed", "tx_9", "active", MAINTENANT + PERIODE)
+    v = sf()
+    sub = v.get(models.Subscription, t.id)
+    assert (sub.plan, sub.addons) == ("pro", ["voice"])
+    assert alertes == []
+
+
+def test_rattrapage_relit_par_session_sinon_par_transaction(sf):
+    s = sf()
+    t = _etablissement(s)
+    p1 = _paiement(s, t, session_id="cs_A", tx_id="tx_A", age=timedelta(minutes=30))
+    p2 = _paiement(s, t, session_id=None, tx_id="tx_B", age=timedelta(minutes=20))
+    lire = _Lecteur(lambda session_id, tx_id: {"statut": "pending"})
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    # I2 : la transaction connue de la ligne est passée, la session à défaut.
+    assert lire.appels == [{"session_id": "cs_A", "tx_id": "tx_A"}, {"session_id": "", "tx_id": "tx_B"}]
+    assert _en_base(sf, p1)[0] == _en_base(sf, p2)[0] == "pending"
+
+
+def test_rattrapage_ignore_les_paiements_recents(sf):
+    s = sf()
+    t = _etablissement(s)
+    recent = _paiement(s, t, age=timedelta(minutes=4))
+    lire = _Lecteur(_lecture(recent))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    assert lire.appels == []
+    assert _en_base(sf, recent)[0] == "pending"
+    # Cinq minutes pile : la ligne est relue.
+    limite = _paiement(s, t, age=timedelta(minutes=5))
+    lire.reponse = _lecture(limite)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert [a["session_id"] for a in lire.appels] == [limite.provider_session_id]
+
+
+def test_rattrapage_ignore_geniuspay_et_les_lignes_tranchees(sf):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, provider="geniuspay", age=timedelta(hours=2))
+    for statut in ("completed", "failed", "expired", "refunded", "anomalie", "deja_inclus"):
+        _paiement(s, t, status=statut, age=timedelta(hours=30))
+    lire = _Lecteur(AssertionError("aucune relecture attendue"))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    assert lire.appels == []
+    v = sf()
+    assert v.query(models.Payment).filter_by(provider="geniuspay").one().status == "pending"
+
+
+@pytest.mark.parametrize("statut, alerte", [("failed", 0), ("expired", 0), ("refunded", 1)])
+def test_rattrapage_ferme_un_expire(sf, alertes, statut, alerte):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lire = _Lecteur(_lecture(p, statut=statut))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[:3] == (statut, None, "trial")
+    assert len(alertes) == alerte
+
+
+def test_rattrapage_lecture_non_conforme_ferme_la_ligne(sf, alertes):
+    s = sf()
+    t = _etablissement(s, statut="active", plan="pro", fin=MAINTENANT + timedelta(days=9))
+    anomalie = _paiement(s, t, age=timedelta(minutes=30))
+    incluse = _paiement(s, t, kind="addon", plan="", addons=["voice"], age=timedelta(minutes=20))
+    lire = _Lecteur(lambda session_id, tx_id: (
+        _lecture(anomalie, montant=1) if session_id == anomalie.provider_session_id
+        else _lecture(incluse, tx_id="tx_inc")))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, fermes=2)
+    assert _en_base(sf, anomalie)[0] == "anomalie"
+    assert _en_base(sf, incluse)[0] == "deja_inclus"
+    assert len(alertes) == 2
+
+
+@pytest.mark.parametrize("lecture_k, alerte", [
+    ({"statut": "pending"}, 0), ({"statut": "held"}, 0), ({"statut": "inconnu"}, 0),
+    ({"ref": ""}, 1),  # relecture incomplète : une alerte par paiement (traiter_lecture)
+])
+def test_rattrapage_laisse_en_attente_avant_24h(sf, alertes, lecture_k, alerte):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=23, minutes=49))
+    lire = _Lecteur(_lecture(p, **lecture_k))
+    for i in range(3):  # une relecture toutes les 5 minutes entre 1 h et 24 h
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=5 * i), lecteur=lire) == VIDE
+        assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert len(lire.appels) == 3
+    assert len(alertes) == alerte and not any(GARDE in a for a in alertes)
+
+
+# --- Au-delà de 24 h -----------------------------------------------------------
+
+@pytest.mark.parametrize("statut_lu, statut_final", [
+    ("pending", "expired"),   # « open » et « processing » sont lus « pending » par lomi.py
+    ("expired", "expired"),
+    ("failed", "failed"),
+])
+def test_rattrapage_apres_24h_expire_la_ligne(sf, alertes, statut_lu, statut_final):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=24))
+    lire = _Lecteur(_lecture(p, statut=statut_lu))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[:3] == (statut_final, None, "trial")
+    assert alertes == []
+    # Ligne fermée : plus jamais relue.
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    assert len(lire.appels) == 1
+
+
+def test_rattrapage_apres_24h_un_paiement_paye_est_encore_active(sf):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(days=3))
+    lire = _Lecteur(_lecture(p))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:3] == ("completed", "tx_1", "active")
+
+
+@pytest.mark.parametrize("lecture_k", [{"ref": ""}, {"montant": 0}, {"statut": "inconnu"}, {"statut": "held"}])
+def test_rattrapage_ligne_illisible_jamais_expiree_et_alerte_une_fois_par_jour(sf, alertes, lecture_k):
+    """Payé peut-être, mais illisible : la ligne n'est jamais cachée par une
+    expiration. Elle reste en attente, est comptée « gardée », l'opérateur est
+    prévenu au plus une fois par jour."""
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(_lecture(p, **lecture_k))
+    for minutes in (0, 60, 120, 600):  # même journée, une relecture par heure au-delà de 24 h
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes),
+                                  lecteur=lire) == dict(VIDE, gardes=1)
+        assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    gardees = [a for a in alertes if GARDE in a]
+    assert len(gardees) == 1
+    assert "Chez Awa" in gardees[0] and p.wapy_ref in gardees[0] and "None" not in gardees[0]
+    # Le lendemain : une nouvelle alerte, la ligne reste gardée.
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1), lecteur=lire) == dict(VIDE, gardes=1)
+    assert len([a for a in alertes if GARDE in a]) == 2
+    # Relecture enfin claire : le paiement est activé.
+    lire.reponse = _lecture(p)
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1, hours=1),
+                              lecteur=lire) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:3] == ("completed", "tx_1", "active")
+
+
+def test_rattrapage_ligne_sans_identifiant(sf):
+    s = sf()
+    t = _etablissement(s)
+    jeune = _paiement(s, t, session_id=None, age=timedelta(hours=2))
+    vieille = _paiement(s, t, session_id=None, age=timedelta(hours=24, minutes=1))
+    lire = _Lecteur(AssertionError("rien à relire"))
+    # Rien à relire : la jeune attend (création peut-être en cours), la vieille expire.
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, fermes=1)
+    assert lire.appels == []
+    assert _en_base(sf, jeune)[0] == "pending"
+    assert _en_base(sf, vieille)[0] == "expired"
+
+
+# --- Échec fermé, erreurs, limite ------------------------------------------------
+
+def _non_configure(monkeypatch, reglage):
+    if reglage == "cle_absente":
+        monkeypatch.delenv("LOMI_SECRET_KEY")
+    elif reglage == "secret_absent":
+        monkeypatch.delenv("LOMI_WEBHOOK_SECRET")
+    else:
+        monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+
+
+@pytest.mark.parametrize("reglage", ["cle_absente", "secret_absent", "cle_live_en_sandbox"])
+def test_rattrapage_lomi_non_configure_rend_zero_sans_appel(sf, monkeypatch, journal, alertes, reglage):
+    # I3 : la base est consultée (des paiements lomi attendent-ils ?), lomi jamais.
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, provider="geniuspay")
+    _paiement(s, t, status="completed")
+    _non_configure(monkeypatch, reglage)
+    lire = _Lecteur(AssertionError("aucune relecture attendue"))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == VIDE
+    assert lire.appels == [] and journal == [] and alertes == []
+
+
+@pytest.mark.parametrize("reglage", ["cle_absente", "secret_absent", "cle_live_en_sandbox"])
+def test_rattrapage_cles_absentes_avec_paiements_lomi_en_attente_alerte_une_fois_par_jour(
+        sf, monkeypatch, journal, alertes, reglage):
+    s = sf()
+    t = _etablissement(s)
+    for _ in range(2):
+        _paiement(s, t)
+    _non_configure(monkeypatch, reglage)
+    lire = _Lecteur(AssertionError("aucune relecture attendue"))
+    for minutes in (0, 2, 30):
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes), lecteur=lire) == VIDE
+    assert lire.appels == []
+    assert len(alertes) == 1 and "2 paiement(s) lomi en attente" in alertes[0]
+    erreurs = [ligne for ligne in journal if ligne.startswith("ERROR") and "lomi" in ligne]
+    assert len(erreurs) == 1  # au plus une fois par heure
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=61), lecteur=lire)
+    assert len([ligne for ligne in journal if ligne.startswith("ERROR") and "lomi" in ligne]) == 2
+    assert len(alertes) == 1
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1), lecteur=lire)
+    assert len(alertes) == 2
+    for texte in alertes + journal:
+        assert CLE not in texte and WHSEC not in texte
+
+
+def test_rattrapage_survit_a_une_lecture_en_erreur(sf, alertes, journal):
+    s = sf()
+    t = _etablissement(s)
+    en_panne = _paiement(s, t, age=timedelta(minutes=50))
+    plantage = _paiement(s, t, age=timedelta(minutes=40))
+    non_conforme = _paiement(s, t, age=timedelta(minutes=30))
+    paye = _paiement(s, t, age=timedelta(minutes=20))
+    reponses = {
+        en_panne.provider_session_id: lomi.LomiError("lomi a répondu HTTP 503"),
+        plantage.provider_session_id: RuntimeError(f"boum {CLE}"),
+        non_conforme.provider_session_id: _lecture(non_conforme, montant=1),
+        paye.provider_session_id: _lecture(paye, tx_id="tx_ok"),
+    }
+    lire = _Lecteur(lambda session_id, tx_id: reponses[session_id])
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1, fermes=1, erreurs=2)
+    assert len(lire.appels) == 4
+    assert _en_base(sf, en_panne)[0] == _en_base(sf, plantage)[0] == "pending"
+    assert _en_base(sf, non_conforme)[0] == "anomalie"
+    assert _en_base(sf, paye)[:2] == ("completed", "tx_ok")
+    assert len(alertes) == 1 and "anomalie" in alertes[0]  # l'alerte d'une ligne suivante part bien
+    erreurs = [ligne for ligne in journal if ligne.startswith("ERROR")]
+    assert len(erreurs) == 2 and all("Rattrapage" in ligne for ligne in erreurs)
+    for ligne in journal:
+        assert CLE not in ligne and WHSEC not in ligne
+    # Un seul bilan INFO pour le cycle.
+    assert len([ligne for ligne in journal if ligne.startswith("INFO Rattrapage")]) == 1
+
+
+def test_rattrapage_sans_rien_a_faire_ne_journalise_rien(sf, journal):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, age=timedelta(minutes=1))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur()) == VIDE
+    assert journal == []
+
+
+def test_rattrapage_base_indisponible_ne_leve_pas(journal):
+    def usine():
+        raise RuntimeError("base indisponible")
+
+    assert paiement.rattraper(usine, now=MAINTENANT, lecteur=_Lecteur()) == dict(VIDE, erreurs=1)
+    assert any(ligne.startswith("ERROR") and "Rattrapage" in ligne for ligne in journal)
+
+
+def test_rattrapage_alerte_durable_envoyee_meme_si_le_commit_echoue(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    incomplete = _paiement(s, t, age=timedelta(minutes=30))
+    non_conforme = _paiement(s, t, age=timedelta(minutes=20))
+
+    def usine():
+        session = sf()
+
+        def commit_en_panne():
+            raise RuntimeError("base indisponible")
+
+        session.commit = commit_en_panne
+        return session
+
+    lire = _Lecteur(lambda session_id, tx_id: (
+        _lecture(incomplete, ref="") if session_id == incomplete.provider_session_id
+        else _lecture(non_conforme, montant=1)))
+    assert paiement.rattraper(usine, now=MAINTENANT, lecteur=lire) == dict(VIDE, erreurs=2)
+    # La relecture incomplète (fait observé chez lomi) est signalée malgré l'annulation ;
+    # l'anomalie, jamais validée, ne l'est pas.
+    assert len(alertes) == 1 and "relecture incomplète" in alertes[0]
+    assert _en_base(sf, incomplete)[0] == _en_base(sf, non_conforme)[0] == "pending"
+
+
+def test_rattrapage_respecte_la_limite(sf):
+    s = sf()
+    t = _etablissement(s)
+    # Créées dans le désordre : le rattrapage prend les plus anciennes d'abord.
+    lignes = [_paiement(s, t, age=timedelta(minutes=10 + i)) for i in (3, 0, 4, 1, 2)]
+    lignes += [_paiement(s, t, age=timedelta(minutes=20 + i)) for i in range(20)]
+    par_age = sorted(lignes, key=lambda p: p.created_at)
+    lire = _Lecteur(lambda session_id, tx_id: {"statut": "pending"})
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert [a["session_id"] for a in lire.appels] == [p.provider_session_id for p in par_age[:20]]
+    # Cycle suivant (moins d'une heure : relues à chaque cycle) : celles jamais
+    # tentées passent d'abord, puis la plus anciennement tentée.
+    lire.appels.clear()
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), limite=3, lecteur=lire)
+    assert [a["session_id"] for a in lire.appels] == [p.provider_session_id for p in par_age[20:23]]
+    lire.appels.clear()
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=4), limite=4, lecteur=lire)
+    assert [a["session_id"] for a in lire.appels] == [
+        p.provider_session_id for p in par_age[23:25] + par_age[0:2]]
+
+
+def test_rattrapage_alertes_seulement_apres_commit(sf, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    illisible = _paiement(s, t, age=timedelta(hours=30))
+    non_conforme = _paiement(s, t, age=timedelta(minutes=40))
+    rembourse = _paiement(s, t, age=timedelta(minutes=30))
+    lignes = (illisible, non_conforme, rembourse)
+    vus = []
+
+    def envoyer(texte, *a, **k):
+        autre = sf()
+        vus.append((texte, [autre.get(models.Payment, p.id).status for p in lignes]))
+        autre.close()
+        return True
+
+    monkeypatch.setattr(paiement.telegram, "envoyer", envoyer)
+    reponses = {
+        illisible.provider_session_id: _lecture(illisible, statut="inconnu"),
+        non_conforme.provider_session_id: _lecture(non_conforme, devise="EUR"),
+        rembourse.provider_session_id: _lecture(rembourse, statut="refunded"),
+    }
+    lire = _Lecteur(lambda session_id, tx_id: reponses[session_id])
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, fermes=2, gardes=1)
+    # Chaque ligne est validée, PUIS signalée, avant la suivante (la plus ancienne d'abord).
+    assert [etats for _texte, etats in vus] == [
+        ["pending", "pending", "pending"],
+        ["pending", "anomalie", "pending"],
+        ["pending", "anomalie", "refunded"],
+    ]
+    assert GARDE in vus[0][0] and "anomalie" in vus[1][0] and "remboursé" in vus[2][0]
+
+
+# --- Idempotence : webhook et rattrapage ---------------------------------------
+
+def _webhook(client, p, event_id="evt_1"):
+    """Livraison signée de PAYMENT_SUCCEEDED pour la ligne `p`."""
+    env = {"id": event_id, "event": "PAYMENT_SUCCEEDED",
+           "timestamp": datetime.now(timezone.utc).isoformat(),
+           "data": {"transaction_id": "tx_1", "checkout_session_id": p.provider_session_id,
+                    "metadata": {"wapy_ref": p.wapy_ref}}}
+    corps = json.dumps(env, separators=(",", ":")).encode()
+    return client.post("/webhook/lomi", content=corps, headers={
+        "Content-Type": "application/json",
+        "X-Lomi-Signature": hmac.new(WHSEC.encode(), corps, hashlib.sha256).hexdigest(),
+        "X-Lomi-Timestamp": datetime.now(timezone.utc).isoformat()})
+
+
+def _abonne(sf):
+    """Abonnement actif à échéance future : une seconde activation se verrait (+2 périodes)."""
+    maintenant = datetime.utcnow()
+    s = sf()
+    fin = maintenant + timedelta(days=10)
+    t = _etablissement(s, statut="active", plan="pro", fin=fin)
+    p = _paiement(s, t, maintenant=maintenant)
+    s.refresh(p)
+    s.expunge(p)  # copie chargée et détachée : lisible après la fermeture de `s`
+    s.close()
+    return maintenant, fin, p
+
+
+@pytest.fixture(params=[False, True], ids=["sqlite", "chemin_postgresql"])
+def chemin(request, monkeypatch):
+    """Les deux chemins de `traiter_lecture` : sans verrou, et relecture sous verrou."""
+    if request.param:
+        monkeypatch.setattr(paiement, "_postgresql", lambda s: True)
+    return request.param
+
+
+def test_rattrapage_et_webhook_croises_activent_une_fois(sf, monkeypatch, chemin):
+    maintenant, fin, p = _abonne(sf)
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", _Lecteur(_lecture(p)))
+    client = TestClient(create_app(session_factory=sf))
+    # Webhook traité d'abord, puis rattrapage : la ligne n'est plus en attente.
+    assert _webhook(client, p).status_code == 200
+    lire = _Lecteur(_lecture(p))
+    assert paiement.rattraper(sf, now=maintenant, lecteur=lire) == VIDE
+    assert lire.appels == []
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)
+
+
+def test_webhook_pendant_la_relecture_du_rattrapage_active_une_fois(sf, monkeypatch, chemin):
+    maintenant, fin, p = _abonne(sf)
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", _Lecteur(_lecture(p)))
+    client = TestClient(create_app(session_factory=sf))
+    codes = []
+
+    def lecture_croisee(session_id, tx_id):
+        codes.append(_webhook(client, p).status_code)  # le webhook arrive et active
+        return _lecture(p)
+
+    assert paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(lecture_croisee)) == VIDE
+    assert codes == [200]
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)
+
+
+def test_rattrapage_deux_fois_active_une_fois(sf):
+    maintenant, fin, p = _abonne(sf)
+    lire = _Lecteur(_lecture(p))
+    assert paiement.rattraper(sf, now=maintenant, lecteur=lire) == dict(VIDE, actives=1)
+    assert paiement.rattraper(sf, now=maintenant + timedelta(minutes=2), lecteur=lire) == VIDE
+    assert len(lire.appels) == 1
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)
+
+
+def test_deux_rattrapages_concurrents_activent_une_fois(sf, chemin):
+    maintenant, fin, p = _abonne(sf)
+    bilans = []
+
+    def lecture_croisee(session_id, tx_id):
+        # Un second rattrapage passe pendant la relecture du premier.
+        bilans.append(paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(_lecture(p))))
+        return _lecture(p)
+
+    assert paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(lecture_croisee)) == VIDE
+    assert bilans == [dict(VIDE, actives=1)]
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)
+
+
+# --- Boucle de supervision -------------------------------------------------------
+
+class _Arret(Exception):
+    pass
+
+
+def test_boucle_de_supervision_appelle_le_rattrapage(monkeypatch):
+    from saas import relance
+
+    appels = []
+
+    def note(nom):
+        return lambda *a, **k: appels.append((nom, a))
+
+    monkeypatch.setattr(health, "check_once", note("check_once"))
+    monkeypatch.setattr(health, "enforce_subscriptions", note("enforce_subscriptions"))
+    monkeypatch.setattr(health, "send_booking_reminders", note("send_booking_reminders"))
+    monkeypatch.setattr(health, "entretien_si_du", note("entretien_si_du"))
+    monkeypatch.setattr(relance, "cycle", note("relance"))
+    monkeypatch.setattr(paiement, "rattraper", note("rattraper"))
+    vraie_pause = asyncio.sleep
+
+    async def pause(delai, *a, **k):
+        if delai == 999:
+            raise _Arret()  # un seul tour de boucle
+        return await vraie_pause(delai, *a, **k)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    usine = object()
+    with pytest.raises(_Arret):
+        asyncio.run(health.run_health_loop(usine, object(), interval=999))
+    noms = [nom for nom, _a in appels]
+    assert ("rattraper", (usine,)) in appels
+    # Avant l'expiration des abonnements : un renouvellement payé dont le webhook
+    # s'est perdu ne suspend pas le client.
+    assert noms.index("rattraper") < noms.index("enforce_subscriptions")
+
+
+# --- Rotation : pas de famine (I1) ------------------------------------------------
+
+def _par_session(reponses, defaut=None):
+    """Lecteur qui répond selon la session relue (`defaut` pour les autres)."""
+    return _Lecteur(lambda session_id, tx_id: reponses.get(session_id, defaut))
+
+
+def _lues(lire, lignes):
+    sessions = {a["session_id"] for a in lire.appels}
+    return [p for p in lignes if p.provider_session_id in sessions]
+
+
+def test_un_webhook_perdu_recent_passe_malgre_les_lignes_bloquees(sf):
+    s = sf()
+    t = _etablissement(s)
+    bloquees = [_paiement(s, t, age=timedelta(hours=30, minutes=i)) for i in range(25)]
+    perdu = _paiement(s, t, age=timedelta(minutes=10))
+    lire = _par_session({perdu.provider_session_id: _lecture(perdu)}, defaut={"statut": "inconnu"})
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1, gardes=19)
+    assert len(lire.appels) == 20
+    assert _en_base(sf, perdu)[:3] == ("completed", "tx_1", "active")
+    assert len(_lues(lire, bloquees)) == 19
+
+
+def test_les_lignes_bloquees_ne_sont_pas_relues_a_chaque_cycle(sf):
+    s = sf()
+    t = _etablissement(s)
+    bloquees = [_paiement(s, t, age=timedelta(hours=30, minutes=i)) for i in range(25)]
+    lire = _Lecteur({"statut": "inconnu"})
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    premieres = _lues(lire, bloquees)
+    assert len(premieres) == 20  # sans ligne récente, les anciennes ont toutes les places
+    lire.appels.clear()
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire)
+    assert sorted(p.id for p in _lues(lire, bloquees)) == sorted(
+        p.id for p in bloquees if p not in premieres)  # les 5 jamais tentées
+    lire.appels.clear()
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=4), lecteur=lire)
+    assert lire.appels == []  # au-delà de 24 h : une relecture par heure au plus
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=60), lecteur=lire)
+    assert sorted(p.id for p in _lues(lire, bloquees)) == sorted(p.id for p in premieres)
+
+
+def test_delai_entre_deux_relectures_selon_l_age(sf):
+    s = sf()
+    t = _etablissement(s)
+    moins_d_une_heure = _paiement(s, t, age=timedelta(minutes=20))
+    deux_heures = _paiement(s, t, age=timedelta(hours=2))
+    lire = _Lecteur({"statut": "pending"})
+    lus = []
+    for minutes in (0, 2, 5):
+        lire.appels.clear()
+        paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes), lecteur=lire)
+        lus.append([p.id for p in _lues(lire, [moins_d_une_heure, deux_heures])])
+    assert lus == [[moins_d_une_heure.id, deux_heures.id],
+                   [moins_d_une_heure.id],                    # à chaque cycle
+                   [moins_d_une_heure.id, deux_heures.id]]    # toutes les 5 minutes
+
+
+def test_des_places_reservees_aux_lignes_de_plus_de_24h(sf):
+    s = sf()
+    t = _etablissement(s)
+    recentes = [_paiement(s, t, age=timedelta(minutes=10 + i)) for i in range(30)]
+    anciennes = [_paiement(s, t, age=timedelta(hours=30, minutes=i)) for i in range(10)]
+    lire = _Lecteur({"statut": "inconnu"})
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert len(lire.appels) == 20
+    assert len(_lues(lire, anciennes)) == 5 and len(_lues(lire, recentes)) == 15
+    # Places réservées inutilisées : rendues aux autres (test_rattrapage_respecte_la_limite,
+    # 25 lignes récentes, 20 lues) ; sans ligne récente, les anciennes prennent tout
+    # (test_les_lignes_bloquees_ne_sont_pas_relues_a_chaque_cycle).
+
+
+def test_budget_de_temps_reporte_le_reste_au_cycle_suivant(sf, journal):
+    s = sf()
+    t = _etablissement(s)
+    lignes = [_paiement(s, t, age=timedelta(minutes=10 + i)) for i in range(5)]
+    par_age = sorted(lignes, key=lambda p: p.created_at)
+    horloge = [0.0]
+
+    def lent(session_id, tx_id):
+        horloge[0] += 11  # chaque relecture coûte 11 s
+        return {"statut": "pending"}
+
+    lire = _Lecteur(lent)
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire, horloge=lambda: horloge[0])
+    assert [a["session_id"] for a in lire.appels] == [p.provider_session_id for p in par_age[:3]]
+    assert any(ligne.startswith("WARNING Rattrapage") and "2 paiement(s) reporté(s)" in ligne
+               for ligne in journal)
+    lire.appels.clear()
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire, horloge=lambda: horloge[0])
+    # Les deux reportées passent d'abord.
+    assert [a["session_id"] for a in lire.appels][:2] == [p.provider_session_id for p in par_age[3:5]]
+
+
+# --- Erreurs persistantes : escalade (I2) -------------------------------------------
+
+IMPOSSIBLE = "rattrapage lomi impossible"  # marqueur de l'alerte d'erreurs persistantes
+
+
+def test_erreurs_persistantes_alertent_une_fois_par_jour_quel_que_soit_l_age(sf, alertes, journal):
+    s = sf()
+    t = _etablissement(s)
+    vieille = _paiement(s, t, age=timedelta(hours=25))
+    secrete = _paiement(s, t, age=timedelta(hours=26))
+    jeune = _paiement(s, t, age=timedelta(hours=2))
+    lire = _par_session({secrete.provider_session_id: RuntimeError(f"boum {CLE} {WHSEC}")},
+                        defaut=lomi.LomiError("lomi a répondu HTTP 404"))
+
+    def cycle(minutes):
+        return paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes), lecteur=lire)
+
+    assert cycle(0) == dict(VIDE, erreurs=3)
+    assert cycle(60) == dict(VIDE, erreurs=3)
+    assert [a for a in alertes if IMPOSSIBLE in a] == []
+    assert cycle(120) == dict(VIDE, erreurs=3)  # troisième erreur de suite
+    impossibles = [a for a in alertes if IMPOSSIBLE in a]
+    assert len(impossibles) == 3  # I1 : la jeune aussi, l'âge n'est plus exigé
+    assert any(f"n°{vieille.id}" in a and "HTTP 404" in a for a in impossibles)
+    assert any(f"n°{secrete.id}" in a and "RuntimeError" in a for a in impossibles)
+    assert any(f"n°{jeune.id}" in a for a in impossibles)
+    cycle(180)
+    cycle(600)
+    assert len([a for a in alertes if IMPOSSIBLE in a]) == 3  # une fois par jour
+    cycle(24 * 60)  # le lendemain, de nouveau
+    for p in (vieille, secrete, jeune):
+        assert len([a for a in alertes if IMPOSSIBLE in a and f"n°{p.id} (" in a]) == 2
+    for texte in alertes + journal:
+        assert CLE not in texte and WHSEC not in texte
+    # ERROR une fois par ligne et par jour, WARNING ensuite.
+    pour = [ligne for ligne in journal if f"paiement {vieille.id} " in ligne and "Rattrapage" in ligne]
+    assert [ligne.split()[0] for ligne in pour] == ["ERROR", "WARNING", "WARNING", "WARNING", "WARNING", "ERROR"]
+    assert all(_en_base(sf, p)[0] == "pending" for p in (vieille, secrete, jeune))
+
+
+def test_une_lecture_reussie_remet_le_compteur_d_erreurs_a_zero(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(lomi.LomiError("lomi injoignable (Timeout)"))
+    for heure, reponse in enumerate([lire.reponse, lire.reponse, {"statut": "inconnu"},
+                                     lire.reponse, lire.reponse]):
+        lire.reponse = reponse
+        paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=heure), lecteur=lire)
+    assert [a for a in alertes if IMPOSSIBLE in a] == []  # jamais 3 erreurs de suite
+    assert len(lire.appels) == 5
+
+
+def test_conflit_d_unicite_alerte_immediatement_une_fois(sf, alertes, journal):
+    s = sf()
+    t = _etablissement(s)
+    _paiement(s, t, status="completed", tx_id="tx_dup", age=timedelta(hours=3))
+    conflit = _paiement(s, t, age=timedelta(minutes=30))
+    suivant = _paiement(s, t, age=timedelta(minutes=20))
+    lire = _par_session({conflit.provider_session_id: _lecture(conflit, tx_id="tx_dup"),
+                         suivant.provider_session_id: _lecture(suivant, tx_id="tx_suivant")})
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1, erreurs=1)
+    impossibles = [a for a in alertes if IMPOSSIBLE in a]
+    assert len(impossibles) == 1 and f"n°{conflit.id}" in impossibles[0]
+    assert "IntegrityError" in impossibles[0]
+    assert _en_base(sf, conflit)[:2] == ("pending", None)  # rien d'enregistré pour la ligne en conflit
+    assert _en_base(sf, suivant)[0] == "completed"  # le cycle continue
+    # Même conflit au cycle suivant : pas de seconde alerte dans la journée.
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire) == dict(VIDE, erreurs=1)
+    assert len([a for a in alertes if IMPOSSIBLE in a]) == 1
+    for texte in alertes + journal:
+        assert CLE not in texte and WHSEC not in texte
+
+
+# --- Statut changé pendant la relecture (M3) -------------------------------------------
+
+def test_statut_change_pendant_la_relecture_n_est_pas_ecrase(sf, chemin):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+
+    def lecture_croisee(session_id, tx_id):
+        autre = sf()
+        autre.get(models.Payment, p.id).status = "refunded"  # remboursé entre-temps
+        autre.commit()
+        autre.close()
+        return _lecture(p)
+
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(lecture_croisee)) == VIDE
+    assert _en_base(sf, p)[:3] == ("refunded", None, "trial")
+
+
+def test_traiter_lecture_exiger_pending_relu_sous_verrou(sf, monkeypatch):
+    monkeypatch.setattr(paiement, "_postgresql", lambda s: True)  # relecture sous verrou
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    assert p.status == "pending"  # copie en mémoire, bientôt périmée
+    autre = sf()
+    autre.get(models.Payment, p.id).status = "refunded"
+    autre.commit()
+    autre.close()
+    assert paiement.traiter_lecture(s, p, _lecture(p), MAINTENANT, exiger_pending=True) == "deja_traite"
+    s.commit()
+    assert _en_base(sf, p)[:3] == ("refunded", None, "trial")
+
+
+# --- Marqueurs posés après la mise en file, alertes durables seulement (M4, M5) -----
+
+def test_marqueur_du_jour_pose_seulement_apres_la_mise_en_file(sf, alertes, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur({"statut": "inconnu"})
+    vrai = paiement._signaler
+    pannes = [1]
+
+    def signaler(*a, **k):
+        if pannes:
+            pannes.pop()
+            raise RuntimeError("base indisponible")
+        return vrai(*a, **k)
+
+    monkeypatch.setattr(paiement, "_signaler", signaler)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, erreurs=1)
+    assert [a for a in alertes if GARDE in a] == []
+    # Même journée : l'alerte qui n'a pas pu partir part au cycle suivant.
+    assert paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=1), lecteur=lire) == dict(VIDE, gardes=1)
+    assert len([a for a in alertes if GARDE in a]) == 1
+
+
+def test_echec_n_envoie_que_les_alertes_durables_meme_si_le_rollback_echoue(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    incomplete = _paiement(s, t, age=timedelta(minutes=30))
+    non_conforme = _paiement(s, t, age=timedelta(minutes=20))
+
+    def usine():
+        session = sf()
+
+        def rollback_en_panne():
+            raise RuntimeError("connexion perdue")
+
+        def commit_en_panne():
+            # La connexion tombe : le rollback échoue aussi, l'écouteur ne vide donc rien.
+            session.rollback = rollback_en_panne
+            raise RuntimeError("connexion perdue")
+
+        session.commit = commit_en_panne
+        return session
+
+    lire = _par_session({incomplete.provider_session_id: _lecture(incomplete, ref=""),
+                         non_conforme.provider_session_id: _lecture(non_conforme, montant=1)})
+    assert paiement.rattraper(usine, now=MAINTENANT, lecteur=lire) == dict(VIDE, erreurs=2)
+    assert len(alertes) == 1 and "relecture incomplète" in alertes[0]
+
+
+# --- Journaux (M6, M8) --------------------------------------------------------------
+
+@pytest.mark.parametrize("lecture_k, motif", [
+    ({"statut": "held"}, "aucune activation"), ({"ref": ""}, "relecture lomi incomplète")])
+def test_avertissement_d_une_ligne_gardee_une_fois_par_jour(sf, journal, lecture_k, motif):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(_lecture(p, **lecture_k))
+    for minutes in (0, 60, 120):
+        assert paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=minutes), lecteur=lire) == dict(VIDE, gardes=1)
+    assert len([ligne for ligne in journal if ligne.startswith("WARNING") and motif in ligne]) == 1
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(days=1), lecteur=lire)
+    assert len([ligne for ligne in journal if ligne.startswith("WARNING") and motif in ligne]) == 2
+    # Bilan INFO seulement quand une ligne est activée ou fermée.
+    assert not any(ligne.startswith("INFO Rattrapage") for ligne in journal)
+
+
+def test_ligne_expiree_a_24h_journalisee(sf, journal):
+    s = sf()
+    t = _etablissement(s)
+    lue = _paiement(s, t, age=timedelta(hours=25))
+    sans_id = _paiement(s, t, session_id=None, age=timedelta(hours=26))
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur({"statut": "pending"}))
+    for p in (lue, sans_id):
+        lignes = [ligne for ligne in journal if ligne.startswith(f"INFO Paiement {p.id} expiré")]
+        assert len(lignes) == 1 and p.wapy_ref not in lignes[0]
+    assert len([ligne for ligne in journal if ligne.startswith("INFO Rattrapage")]) == 1
+
+
+# --- Cas limites (M9) -----------------------------------------------------------------
+
+@pytest.mark.parametrize("age", [timedelta(minutes=10), timedelta(hours=25)])
+@pytest.mark.parametrize("statut", ["completed", "pending", "inconnu"])
+def test_ligne_verrouillee_ailleurs_ni_comptee_ni_changee(sf, alertes, monkeypatch, age, statut):
+    monkeypatch.setattr(paiement, "_verrouiller", lambda s, payment: None)  # SKIP LOCKED : rien
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=age)
+    sans_id = _paiement(s, t, session_id=None, age=age)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut=statut))) == VIDE
+    assert _en_base(sf, p)[:3] == _en_base(sf, sans_id)[:3] == ("pending", None, "trial")
+    assert alertes == []
+
+
+def test_rattrapage_puis_webhook_repond_200_sans_rien_reappliquer(sf, monkeypatch):
+    maintenant, fin, p = _abonne(sf)
+    assert paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(_lecture(p))) == dict(VIDE, actives=1)
+    lire_webhook = _Lecteur(_lecture(p))
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lire_webhook)
+    client = TestClient(create_app(session_factory=sf))
+    r = _webhook(client, p)
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert lire_webhook.appels == []  # ligne déjà tranchée : ni relecture ni application
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)
+    v = sf()
+    assert v.get(models.WebhookEvent, "evt_1") is not None
+
+
+def test_memoires_du_rattrapage_oublient_les_lignes_fermees(sf):
+    s = sf()
+    t = _etablissement(s)
+    fermee = _paiement(s, t)
+    gardee = _paiement(s, t, age=timedelta(hours=25))
+    lire = _par_session({fermee.provider_session_id: _lecture(fermee)}, defaut={"statut": "inconnu"})
+    paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert set(paiement._DERNIERS_ESSAIS) == {fermee.id, gardee.id}
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(minutes=2), lecteur=lire)
+    # La ligne activée n'est plus candidate : ses mémoires sont oubliées, pas celles de la gardée.
+    assert set(paiement._DERNIERS_ESSAIS) == {gardee.id}
+    assert set(paiement._GARDES_SIGNALES) == {gardee.id}
+
+
+# --- Échec après une lecture réussie, transaction hors format, fenêtre récente --------
+
+def _usine_en_panne(sf, panne):
+    """Sessions dont le commit lève OperationalError tant que `panne[0]` est vrai."""
+    from sqlalchemy.exc import OperationalError
+
+    def usine():
+        session = sf()
+        if panne[0]:
+            def commit_en_panne():
+                raise OperationalError("COMMIT", {}, Exception("base indisponible"))
+
+            session.commit = commit_en_panne
+        return session
+
+    return usine
+
+
+def test_echec_apres_une_lecture_reussie_compte_et_escalade(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur(_lecture(p))
+    panne = [True]
+    usine = _usine_en_panne(sf, panne)
+    for heure in range(3):  # la relecture réussit, le commit échoue
+        assert paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=heure), lecteur=lire) == dict(VIDE, erreurs=1)
+        assert paiement._ERREURS_CONSECUTIVES[p.id] == heure + 1  # jamais remis à zéro par la relecture
+    impossibles = [a for a in alertes if IMPOSSIBLE in a]
+    assert len(impossibles) == 1 and "OperationalError" in impossibles[0] and f"n°{p.id} (" in impossibles[0]
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    # Commit enfin réussi : activation, compteur remis à zéro, pas de nouvelle alerte.
+    panne[0] = False
+    assert paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=3), lecteur=lire) == dict(VIDE, actives=1)
+    assert p.id not in paiement._ERREURS_CONSECUTIVES
+    assert len([a for a in alertes if IMPOSSIBLE in a]) == 1
+
+
+def test_un_commit_reussi_remet_le_compteur_a_zero(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    lire = _Lecteur({"statut": "inconnu"})  # ligne gardée : elle reste en attente
+    panne = [True]
+    usine = _usine_en_panne(sf, panne)
+    for heure, en_panne in enumerate([True, True, False, True, True]):
+        panne[0] = en_panne
+        paiement.rattraper(usine, now=MAINTENANT + timedelta(hours=heure), lecteur=lire)
+    assert paiement._ERREURS_CONSECUTIVES[p.id] == 2
+    assert [a for a in alertes if IMPOSSIBLE in a] == []  # jamais 3 échecs de suite
+
+
+@pytest.mark.parametrize("tx", ["t" * 121, "t" * 200, "tx 1", "tx_1\n", "tx/1"])
+def test_transaction_relue_hors_format_jamais_enregistree(sf, journal, tx):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    lire = _Lecteur(_lecture(p, tx_id=tx))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:3] == ("completed", None, "active")  # activé quand même
+    avertis = [ligne for ligne in journal if ligne.startswith("WARNING") and "transaction" in ligne]
+    assert len(avertis) == 1 and tx.strip() not in avertis[0]
+
+
+def test_transaction_de_120_caracteres_enregistree(sf):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, tx_id="t" * 120))) == dict(VIDE, actives=1)
+    assert _en_base(sf, p)[:2] == ("completed", "t" * 120)
+
+
+def test_fenetre_recente_ne_cache_jamais_une_ligne_toute_fraiche(sf):
+    """300 lignes en attente (10 min à 20 h), toutes déjà tentées, et un webhook
+    perdu tout frais (6 min) : il est relu dès le cycle suivant."""
+    s = sf()
+    t = _etablissement(s)
+    pas = (timedelta(hours=20) - timedelta(minutes=10)) / 299
+    lignes = [models.Payment(tenant_id=t.id, provider="lomi", kind="subscription", plan="pro",
+                             addons=[], amount=billing.price_for("pro", []), currency="XOF",
+                             status="pending", wapy_ref=uuid.uuid4().hex,
+                             provider_session_id=f"cs_vieux_{i}", environnement="sandbox",
+                             created_at=MAINTENANT - timedelta(minutes=10) - pas * i)
+              for i in range(300)]
+    s.add_all(lignes)
+    s.commit()
+    frais = _paiement(s, t, age=timedelta(minutes=6))
+    # Régime établi : toutes les lignes ont été tentées il y a une minute.
+    paiement._DERNIERS_ESSAIS.update({p.id: MAINTENANT - timedelta(minutes=1) for p in lignes})
+    lire = _par_session({frais.provider_session_id: _lecture(frais)}, defaut={"statut": "pending"})
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)["actives"] == 1
+    assert lire.appels[0] == {"session_id": frais.provider_session_id, "tx_id": ""}
+    assert _en_base(sf, frais)[:3] == ("completed", "tx_1", "active")
+
+
+@pytest.mark.parametrize("brut", [None, "completed", ["completed"], 42])
+def test_relecture_qui_n_est_pas_un_dictionnaire_apres_24h_garde_la_ligne(sf, alertes, brut):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(hours=25))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(brut)) == dict(VIDE, gardes=1)
+    assert _en_base(sf, p)[:3] == ("pending", None, "trial")
+    assert len([a for a in alertes if GARDE in a]) == 1
+
+
+# --- Environnement de la ligne (C1) -------------------------------------------------
+
+@pytest.mark.parametrize("ligne, courant", [("sandbox", "live"), ("live", "sandbox"), (None, "sandbox")])
+def test_rattrapage_ligne_d_un_autre_environnement_ignoree_et_signalee_une_fois(
+        sf, alertes, monkeypatch, ligne, courant):
+    if courant == "live":
+        monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+        monkeypatch.setenv("LOMI_ENV", "live")
+        monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.example")
+    s = sf()
+    t = _etablissement(s)
+    autre = _paiement(s, t, environnement=ligne, age=timedelta(hours=30))
+    sans_id = _paiement(s, t, environnement=ligne, session_id=None, age=timedelta(hours=30))
+    bonne = _paiement(s, t, environnement=courant)
+    lire = _par_session({bonne.provider_session_id: _lecture(bonne)},
+                        defaut=AssertionError("ligne d'un autre environnement relue"))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=lire) == dict(VIDE, actives=1)
+    assert lire.appels == [{"session_id": bonne.provider_session_id, "tx_id": ""}]
+    for p in (autre, sans_id):  # ni activée, ni expirée, ni changée
+        assert _en_base(sf, p)[:2] == ("pending", None)
+    signalees = [a for a in alertes if "environnement" in a]
+    assert len(signalees) == 1 and f"n°{autre.id}" in signalees[0] and f"n°{sans_id.id}" in signalees[0]
+    # Cycles suivants : plus d'alerte pour ces lignes.
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=2), lecteur=lire)
+    assert len([a for a in alertes if "environnement" in a]) == 1
+    # Le webhook partage la mémoire : pas de seconde alerte pour la même ligne.
+    assert paiement.signaler_environnement(autre.id, autre.environnement) is False
+
+
+# --- Relecture vérifiée (I2) ---------------------------------------------------------
+
+def test_rattrapage_relit_par_lire_paiement_verifie(sf, monkeypatch):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, tx_id="tx_A")
+    lire = _Lecteur(_lecture(p, tx_id="tx_A"))
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lire)
+    monkeypatch.setattr(lomi, "lire_paiement", _Lecteur(AssertionError("lire_paiement ne sert plus")))
+    assert paiement.rattraper(sf, now=MAINTENANT) == dict(VIDE, actives=1)
+    assert lire.appels == [{"session_id": p.provider_session_id, "tx_id": "tx_A"}]
+
+
+def _session_seule(statut):
+    return {"statut": "inconnu", "montant": 0, "montant_brut": 0, "devise": "", "ref": "", "tx_id": "",
+            "session_id": "", "statut_session": statut, "source": "session"}
+
+
+@pytest.mark.parametrize("statut_session, age, tx, attendu", [
+    ("expired", timedelta(hours=2, minutes=1), None, "expired"),   # session expirée, aucune transaction
+    ("expired", timedelta(hours=1, minutes=59), None, "pending"),  # trop tôt
+    ("expired", timedelta(hours=3), "tx_connu", "pending"),        # une transaction est connue
+    ("failed", timedelta(hours=3), None, "pending"),               # la session seule ne conclut pas
+    ("pending", timedelta(hours=3), None, "pending"),
+])
+def test_session_seule_ne_ferme_que_expiree_sans_transaction_apres_2h(sf, alertes, statut_session, age, tx, attendu):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=age, tx_id=tx)
+    lire = _Lecteur(_session_seule(statut_session))
+    bilan = paiement.rattraper(sf, now=MAINTENANT, lecteur=lire)
+    assert bilan == (dict(VIDE, fermes=1) if attendu == "expired" else VIDE)
+    assert _en_base(sf, p)[:3] == (attendu, None if tx is None else tx, "trial")
+
+
+@pytest.mark.parametrize("statut", ["failed", "expired"])
+def test_echec_lu_sur_la_transaction_ferme_la_ligne(sf, statut):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t, age=timedelta(minutes=30))
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut=statut))) == dict(VIDE, fermes=1)
+    assert _en_base(sf, p)[0] == statut
+
+
+# --- Signaux contradictoires : succès signé puis ligne fermée (I1) -----------------
+
+@pytest.mark.parametrize("cas", ["transaction_failed", "transaction_expired", "pending_24h", "session_expiree"])
+def test_ligne_fermee_apres_un_succes_signe_alerte_signaux_contradictoires(sf, alertes, cas):
+    s = sf()
+    t = _etablissement(s)
+    age = timedelta(hours=25) if cas == "pending_24h" else timedelta(hours=3)
+    p = _paiement(s, t, age=age)
+    paiement._SUCCES_SIGNALES.add(p.id)
+    lecture = {"transaction_failed": _lecture(p, statut="failed"),
+               "transaction_expired": _lecture(p, statut="expired"),
+               "pending_24h": _lecture(p, statut="pending"),
+               "session_expiree": _session_seule("expired")}[cas]
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(lecture)) == dict(VIDE, fermes=1)
+    contradictoires = [a for a in alertes if "signaux contradictoires" in a]
+    assert len(contradictoires) == 1 and f"n°{p.id}" in contradictoires[0]
+    assert "peut-être payé" in contradictoires[0]
+    # Ligne fermée : plus jamais relue, plus d'alerte.
+    paiement.rattraper(sf, now=MAINTENANT + timedelta(hours=2), lecteur=_Lecteur(lecture))
+    assert len([a for a in alertes if "signaux contradictoires" in a]) == 1
+
+
+def test_ligne_fermee_sans_succes_signe_ne_signale_rien(sf, alertes):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    assert paiement.rattraper(sf, now=MAINTENANT, lecteur=_Lecteur(_lecture(p, statut="failed"))) == dict(VIDE, fermes=1)
+    assert alertes == []
+
+
+# --- Verrou toujours pris, ligne toujours relue (I4) ---------------------------------
+
+def test_rattrapage_pendant_la_relecture_du_webhook_active_une_fois_sans_postgresql(sf, monkeypatch):
+    """SQLite, sans émulation PostgreSQL : le rattrapage active la ligne pendant que
+    la relecture du webhook est en vol ; le webhook relit la ligne et ne réactive pas."""
+    maintenant, fin, p = _abonne(sf)
+    bilans = []
+
+    def lecture_webhook(session_id="", tx_id=""):
+        bilans.append(paiement.rattraper(sf, now=maintenant, lecteur=_Lecteur(_lecture(p))))
+        return _lecture(p)
+
+    monkeypatch.setattr(lomi, "lire_paiement_verifie", lecture_webhook)
+    client = TestClient(create_app(session_factory=sf))
+    r = _webhook(client, p)
+    assert r.status_code == 200 and r.json() == {"received": True}
+    assert bilans == [dict(VIDE, actives=1)]
+    assert _en_base(sf, p) == ("completed", "tx_1", "active", fin + PERIODE)  # une seule période
+
+
+def test_verrouiller_relit_toujours_la_ligne(sf):
+    s = sf()
+    t = _etablissement(s)
+    p = _paiement(s, t)
+    autre = sf()
+    autre.get(models.Payment, p.id).status = "completed"
+    autre.commit()
+    autre.close()
+    assert p.status == "pending"  # copie en mémoire périmée
+    assert paiement._verrouiller(s, p).status == "completed"
+
+
+def test_boucle_un_rattrapage_en_erreur_ne_saute_pas_la_suite(monkeypatch):
+    """M7 : le rattrapage a son propre try/except."""
+    from saas import relance
+
+    appels = []
+
+    def note(nom):
+        return lambda *a, **k: appels.append(nom)
+
+    def en_panne(*a, **k):
+        raise RuntimeError("rattrapage en panne")
+
+    monkeypatch.setattr(health, "check_once", note("check_once"))
+    monkeypatch.setattr(health, "enforce_subscriptions", note("enforce_subscriptions"))
+    monkeypatch.setattr(health, "send_booking_reminders", note("send_booking_reminders"))
+    monkeypatch.setattr(health, "entretien_si_du", note("entretien_si_du"))
+    monkeypatch.setattr(relance, "cycle", note("relance"))
+    monkeypatch.setattr(paiement, "rattraper", en_panne)
+    vraie_pause = asyncio.sleep
+
+    async def pause(delai, *a, **k):
+        if delai == 999:
+            raise _Arret()
+        return await vraie_pause(delai, *a, **k)
+
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    with pytest.raises(_Arret):
+        asyncio.run(health.run_health_loop(object(), object(), interval=999))
+    assert appels == ["check_once", "enforce_subscriptions", "send_booking_reminders",
+                      "entretien_si_du", "relance"]

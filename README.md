@@ -50,6 +50,14 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 curl http://localhost:8000/health   # {"status":"ok","service":"Wapy"}
 ```
 
+## Facturation lomi
+
+Les abonnements se paient via lomi, GeniusPay restant en repli (`BILLING_PROVIDER`).
+lomi n'est choisi d'office qu'en live ; en sandbox, il ne sert qu'aux établissements
+de `LOMI_SANDBOX_TENANTS` (les autres paient via GeniusPay).
+Clés, webhook `https://wapy.pro/webhook/lomi`, essai en sandbox, bascule et alertes :
+voir `docs/lomi-facturation.md`.
+
 ## Déploiement
 
 Voir `docs/deploiement.md` (Docker Compose : WAHA + Wapy).

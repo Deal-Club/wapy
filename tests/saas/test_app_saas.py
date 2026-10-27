@@ -1,5 +1,6 @@
 import io
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from sqlalchemy.orm import sessionmaker
@@ -557,6 +558,263 @@ def test_billing_upgrade_pays_difference_and_addon_pays_supplement(monkeypatch):
     assert r2.status_code == 200 and cap["amount"] == supplement and cap["meta"]["kind"] == "addon"
     assert webhook("R-addon", {"addon": "conversations_1000", "kind": "addon"}).status_code == 200
     assert "conversations_1000" in c.get("/api/billing", headers=_auth(tok)).json()["addons"]
+
+
+# --- Choix du fournisseur sur les routes de paiement (lomi, GeniusPay en secours) ---
+
+def _lomi_actif(monkeypatch):
+    # lomi n'est choisi d'office qu'en live (C1) : la sandbox reste sur GeniusPay.
+    for nom in ("BILLING_PROVIDER", "LOMI_SANDBOX_TENANTS", "GENIUSPAY_API_KEY", "GENIUSPAY_API_SECRET"):
+        monkeypatch.delenv(nom, raising=False)
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_live_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec_lomi")
+    monkeypatch.setenv("LOMI_ENV", "live")
+    monkeypatch.setenv("LOMI_API_BASE", "https://api.lomi.example")
+
+
+def _lomi_sandbox(monkeypatch, fournisseur="", liste=None):
+    for nom in ("BILLING_PROVIDER", "LOMI_API_BASE", "LOMI_SANDBOX_TENANTS"):
+        monkeypatch.delenv(nom, raising=False)
+    monkeypatch.setenv("LOMI_SECRET_KEY", "lomi_sk_test_abc")
+    monkeypatch.setenv("LOMI_WEBHOOK_SECRET", "whsec_lomi")
+    monkeypatch.setenv("LOMI_ENV", "sandbox")
+    monkeypatch.setenv("GENIUSPAY_API_KEY", "pk")
+    monkeypatch.setenv("GENIUSPAY_API_SECRET", "sk")
+    if fournisseur:
+        monkeypatch.setenv("BILLING_PROVIDER", fournisseur)
+    if liste is not None:
+        monkeypatch.setenv("LOMI_SANDBOX_TENANTS", liste)
+
+
+def _routes_de_paiement(monkeypatch, sf, c, tok):
+    """Passe par les trois routes ; rend [(fournisseur appelé, ...)]."""
+    from saas import geniuspay, lomi
+    appels = []
+
+    def faux_checkout(amount, titre, ref, success_url, cancel_url, email=""):
+        appels.append("lomi")
+        n = len(appels)
+        return {"session_id": f"cs_{n}", "url": f"https://checkout.lomi/cs_{n}", "expires_at": ""}
+
+    def faux_gp(cfg, amount, desc, cust, meta, **k):
+        appels.append("geniuspay")
+        return {"reference": f"GP-{len(appels)}", "url": f"https://pay/{len(appels)}", "status": "pending"}
+
+    monkeypatch.setattr(lomi, "create_checkout", faux_checkout)
+    monkeypatch.setattr(geniuspay, "create_payment", faux_gp)
+    assert c.post("/api/billing/subscribe", json={"plan": "pro"}, headers=_auth(tok)).status_code == 200
+    _abonnement_actif(sf, plan="pro")
+    assert c.post("/api/billing/upgrade", json={"plan": "business"}, headers=_auth(tok)).status_code == 200
+    assert c.post("/api/billing/addon", json={"addon": "conversations_1000"}, headers=_auth(tok)).status_code == 200
+    return appels
+
+
+def test_sandbox_sans_fournisseur_explicite_les_routes_passent_par_geniuspay(monkeypatch):
+    _lomi_sandbox(monkeypatch)
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    assert c.get("/api/billing", headers=_auth(tok)).json()["enabled"] is True
+    assert _routes_de_paiement(monkeypatch, sf, c, tok) == ["geniuspay"] * 3
+    assert [p.provider for p in sf().query(models.Payment).all()] == ["geniuspay"] * 3
+
+
+@pytest.mark.parametrize("dans_la_liste", [False, True])
+def test_sandbox_lomi_force_seulement_pour_la_liste_blanche(monkeypatch, dans_la_liste):
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    tid = sf().query(models.Tenant).first().id
+    _lomi_sandbox(monkeypatch, "lomi", str(tid) if dans_la_liste else str(tid + 1000))
+    attendu = "lomi" if dans_la_liste else "geniuspay"
+    assert _routes_de_paiement(monkeypatch, sf, c, tok) == [attendu] * 3
+    s = sf()
+    lignes = s.query(models.Payment).all()
+    assert [p.provider for p in lignes] == [attendu] * 3
+    if dans_la_liste:  # environnement noté à la création
+        assert [p.environnement for p in lignes] == ["sandbox"] * 3
+    s.close()
+    # Hors liste, sans clés GeniusPay : paiement désactivé pour ce tenant.
+    monkeypatch.delenv("GENIUSPAY_API_KEY")
+    assert c.get("/api/billing", headers=_auth(tok)).json()["enabled"] is dans_la_liste
+
+
+def test_live_les_routes_passent_par_lomi_et_notent_l_environnement(monkeypatch):
+    _lomi_actif(monkeypatch)
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    assert _routes_de_paiement(monkeypatch, sf, c, tok) == ["lomi"] * 3
+    assert [p.environnement for p in sf().query(models.Payment).all()] == ["live"] * 3
+
+
+def _interdit(qui):
+    def f(*a, **k):
+        raise AssertionError(f"{qui} ne doit pas être appelé")
+    return f
+
+
+def _abonnement_actif(sf, plan="pro"):
+    from datetime import datetime, timedelta
+    s = sf()
+    tid = s.query(models.Tenant).first().id
+    sub = s.get(models.Subscription, tid)
+    sub.status, sub.plan, sub.addons = "active", plan, []
+    sub.current_period_end = datetime.utcnow() + timedelta(days=20)
+    s.commit()
+    s.close()
+    return tid
+
+
+def test_subscribe_passe_par_lomi_quand_il_est_actif(monkeypatch):
+    from saas import app as module_app, billing, geniuspay, lomi
+    _lomi_actif(monkeypatch)
+    appels = []
+
+    def faux_checkout(amount, titre, ref, success_url, cancel_url, email=""):
+        appels.append({"amount": amount, "titre": titre, "ref": ref,
+                       "success_url": success_url, "cancel_url": cancel_url})
+        n = len(appels)
+        return {"session_id": f"cs_{n}", "url": f"https://checkout.lomi/cs_{n}", "expires_at": ""}
+
+    monkeypatch.setattr(lomi, "create_checkout", faux_checkout)
+    monkeypatch.setattr(geniuspay, "create_payment", _interdit("GeniusPay"))
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    assert c.get("/api/billing", headers=_auth(tok)).json()["enabled"] is True
+
+    # Prix calculé côté serveur : montant du client ignoré, option inconnue écartée.
+    r = c.post("/api/billing/subscribe", json={"plan": "pro", "addons": ["voice", "inconnue"], "amount": 1},
+               headers=_auth(tok))
+    attendu = billing.price_for("pro", ["voice"])
+    assert r.status_code == 200 and r.json() == {"checkout_url": "https://checkout.lomi/cs_1", "amount": attendu}
+    assert appels[0]["amount"] == attendu and appels[0]["titre"] == "Abonnement Wapy Pro"
+    assert appels[0]["success_url"] == f"{module_app.PUBLIC_URL}/dashboard?paid=1"
+    assert appels[0]["cancel_url"] == f"{module_app.PUBLIC_URL}/dashboard"
+    s = sf()
+    p = s.query(models.Payment).one()
+    assert (p.provider, p.kind, p.plan, p.addons, p.amount, p.status, p.wapy_ref, p.provider_session_id) == (
+        "lomi", "subscription", "pro", ["voice"], attendu, "pending", appels[0]["ref"], "cs_1")
+    s.close()
+
+    # Montée en gamme et option : même voie, montants toujours calculés côté serveur.
+    _abonnement_actif(sf, plan="pro")
+    diff = billing.PLANS["business"]["price"] - billing.PLANS["pro"]["price"]
+    r = c.post("/api/billing/upgrade", json={"plan": "business"}, headers=_auth(tok))
+    assert r.status_code == 200 and r.json() == {"checkout_url": "https://checkout.lomi/cs_2", "amount": diff}
+    supplement = billing.ADDONS["conversations_1000"]["price"]
+    r = c.post("/api/billing/addon", json={"addon": "conversations_1000"}, headers=_auth(tok))
+    assert r.status_code == 200 and r.json() == {"checkout_url": "https://checkout.lomi/cs_3", "amount": supplement}
+    assert [a["amount"] for a in appels] == [attendu, diff, supplement]
+    assert appels[1]["titre"] == "Passage à Wapy Business"
+    s = sf()
+    lignes = s.query(models.Payment).order_by(models.Payment.id).all()
+    assert [(p.provider, p.kind, p.plan, p.addons, p.amount) for p in lignes[1:]] == [
+        ("lomi", "upgrade", "business", [], diff),
+        ("lomi", "addon", "", ["conversations_1000"], supplement)]
+    s.close()
+
+    # Les garde-fous des routes valent pour les deux fournisseurs.
+    r = c.post("/api/billing/upgrade", json={"plan": "essentiel"}, headers=_auth(tok))
+    assert r.status_code == 400 and r.json()["detail"] == "Choisissez une formule supérieure"
+    r = c.post("/api/billing/addon", json={"addon": "voice"}, headers=_auth(tok))  # incluse dans Pro
+    assert r.status_code == 400 and r.json()["detail"] == "Option déjà incluse"
+    assert c.post("/api/billing/subscribe", json={"plan": "platine"}, headers=_auth(tok)).status_code == 400
+    assert len(appels) == 3
+
+
+def test_subscribe_passe_par_geniuspay_quand_force(monkeypatch):
+    from saas import billing, geniuspay, lomi
+    _lomi_actif(monkeypatch)                              # lomi configuré...
+    monkeypatch.setenv("BILLING_PROVIDER", "geniuspay")   # ...mais GeniusPay forcé
+    monkeypatch.setenv("GENIUSPAY_API_KEY", "pk")
+    monkeypatch.setenv("GENIUSPAY_API_SECRET", "sk")
+    monkeypatch.setattr(lomi, "create_checkout", _interdit("lomi"))
+    cap = []
+
+    def fake_create(cfg, amount, desc, cust, meta, **k):
+        cap.append((amount, desc, meta))
+        return {"reference": f"GP-{len(cap)}", "url": f"https://pay/{len(cap)}", "status": "pending"}
+
+    monkeypatch.setattr(geniuspay, "create_payment", fake_create)
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    tid = sf().query(models.Tenant).first().id
+
+    prix = billing.price_for("pro", ["voice"])
+    r = c.post("/api/billing/subscribe", json={"plan": "pro", "addons": ["voice"]}, headers=_auth(tok))
+    assert r.status_code == 200 and r.json() == {"checkout_url": "https://pay/1", "amount": prix}
+    assert cap[0] == (prix, "Abonnement Wapy Pro",
+                      {"tenant_id": tid, "plan": "pro", "addons": ["voice"], "kind": "subscription"})
+    s = sf()
+    p = s.query(models.Payment).one()
+    assert (p.provider, p.reference, p.description, p.wapy_ref, p.status) == (
+        "geniuspay", "GP-1", "Abonnement Pro", None, "pending")
+    s.close()
+
+    _abonnement_actif(sf, plan="pro")
+    diff = billing.PLANS["business"]["price"] - billing.PLANS["pro"]["price"]
+    assert c.post("/api/billing/upgrade", json={"plan": "business"}, headers=_auth(tok)).json() == {
+        "checkout_url": "https://pay/2", "amount": diff}
+    assert cap[1] == (diff, "Passage à Wapy Business", {"plan": "business", "kind": "upgrade", "tenant_id": tid})
+    ad = billing.ADDONS["conversations_1000"]
+    assert c.post("/api/billing/addon", json={"addon": "conversations_1000"}, headers=_auth(tok)).json() == {
+        "checkout_url": "https://pay/3", "amount": ad["price"]}
+    assert cap[2] == (ad["price"], f"Option Wapy : {ad['label']}",
+                      {"addon": "conversations_1000", "kind": "addon", "tenant_id": tid})
+    s = sf()
+    assert [p.provider for p in s.query(models.Payment).all()] == ["geniuspay"] * 3
+
+
+def test_paiement_lomi_indisponible_502(monkeypatch):
+    from saas import lomi
+    _lomi_actif(monkeypatch)
+
+    def en_panne(*a, **k):
+        raise lomi.LomiError("lomi injoignable (Timeout)")
+
+    monkeypatch.setattr(lomi, "create_checkout", en_panne)
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    r = c.post("/api/billing/subscribe", json={"plan": "pro"}, headers=_auth(tok))
+    assert r.status_code == 502 and r.json()["detail"] == "Impossible de créer le paiement"
+    _abonnement_actif(sf, plan="pro")
+    for route, corps in (("/api/billing/upgrade", {"plan": "business"}),
+                         ("/api/billing/addon", {"addon": "conversations_1000"})):
+        r = c.post(route, json=corps, headers=_auth(tok))
+        assert r.status_code == 502 and r.json()["detail"] == "Impossible de créer le paiement"
+    s = sf()
+    assert [p.status for p in s.query(models.Payment).all()] == ["failed"] * 3
+
+
+@pytest.mark.parametrize("mode", ["live", "sandbox_liste_blanche"])
+def test_lomi_force_sans_cles_refuse_400(monkeypatch, mode):
+    # lomi doit être le fournisseur de CE tenant (live, ou sandbox + liste blanche, C1) :
+    # hors liste blanche en sandbox, le tenant paierait via GeniusPay.
+    from saas import geniuspay, lomi
+    for nom in ("LOMI_SECRET_KEY", "LOMI_WEBHOOK_SECRET", "LOMI_ENV", "LOMI_API_BASE"):
+        monkeypatch.delenv(nom, raising=False)
+    monkeypatch.setenv("BILLING_PROVIDER", "lomi")
+    if mode == "live":
+        monkeypatch.setenv("LOMI_ENV", "live")
+    else:
+        monkeypatch.setenv("LOMI_SANDBOX_TENANTS", ",".join(str(i) for i in range(1, 50)))
+    monkeypatch.setenv("GENIUSPAY_API_KEY", "pk")      # les clés de l'autre fournisseur
+    monkeypatch.setenv("GENIUSPAY_API_SECRET", "sk")   # ne comptent pas
+    monkeypatch.setattr(lomi, "create_checkout", _interdit("lomi"))
+    monkeypatch.setattr(geniuspay, "create_payment", _interdit("GeniusPay"))
+    sf = _factory()
+    c = TestClient(create_app(session_factory=sf))
+    tok = _token(c)
+    r = c.post("/api/billing/subscribe", json={"plan": "pro"}, headers=_auth(tok))
+    assert r.status_code == 400 and r.json()["detail"] == "Paiement non configuré par l'opérateur"
+    _abonnement_actif(sf, plan="pro")
+    r = c.post("/api/billing/addon", json={"addon": "conversations_1000"}, headers=_auth(tok))
+    assert r.status_code == 400 and r.json()["detail"] == "Paiement non configuré par l'opérateur"
+    assert sf().query(models.Payment).count() == 0
 
 
 def test_feature_gating_ai_learn_by_plan():
