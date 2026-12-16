@@ -288,3 +288,50 @@ def test_decide_gere_un_bloc_unique_comme_avant():
     c = _ClientMultiBlocs([bon])
     d = Brain(c, "m").decide("fiche", [], "salut")
     assert d.action == "record" and d.record_type == "Réservation"
+
+
+# --- Lot 1 : une voix d'employé, naturelle du début à la fin -------------------
+#
+# Le client doit avoir une conversation aussi fluide qu'avec un bon employé de
+# l'établissement. Ces règles valent pour LES DEUX canaux : le chat du site web
+# passe par le même `build_system_prompt`, et une règle de ton oubliée sur un
+# canal se voit tout de suite chez le client.
+
+CANAUX = ("whatsapp", "web")
+
+
+def test_voix_employe_sur_les_deux_canaux():
+    for canal in CANAUX:
+        sp = build_system_prompt("x", canal)
+        low = sp.lower()
+        assert "phrases courtes" in low, canal
+        assert "reprends les mots du client" in low, canal
+        assert "tutoie" in low, canal
+        assert "une seule fois" in low, canal           # saluer une seule fois
+        assert "ne répète" in low, canal                 # ni le nom, ni la question
+        assert "varie tes formules" in low, canal
+        assert "n'hésitez pas" in low, canal             # formule bannie, citée
+        assert "je reste à votre disposition" in low, canal
+        assert "en tant qu'assistant" in low, canal
+        assert "une seule question à la fois" in low, canal
+        assert "émojis rares" in low, canal
+        assert "« nous »" in sp, canal                   # parler au nom de l'établissement
+        assert "prénom inventé" in low, canal
+
+
+def test_ne_pas_annoncer_spontanement_que_c_est_automatique():
+    for canal in CANAUX:
+        low = build_system_prompt("x", canal).lower()
+        assert "n'annonce pas spontanément" in low, canal
+
+
+def test_jamais_pretendre_etre_humain_sur_les_deux_canaux():
+    """La limite à respecter : question sincère « robot ou humain ? » -> l'assistant
+    le dit, en une phrase, sans jargon. Et cette question SEULE n'escalade pas."""
+    for canal in CANAUX:
+        sp = build_system_prompt("x", canal)
+        low = sp.lower()
+        assert "robot" in low, canal
+        assert "ne prétends jamais être humain" in low, canal
+        assert "assistant automatique" in low, canal     # l'exemple de réponse
+        assert "n'est pas une escalade" in low, canal

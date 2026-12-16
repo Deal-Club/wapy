@@ -79,6 +79,15 @@ Créneaux disponibles :
 [2026-08-14T09:00] Défrisage
 """
 
+# Formules que le prompt bannit (TON & FORMAT). Elles ne font pas echouer le
+# scenario sur l'action, mais elles signalent une voix de robot poli : c'est
+# exactement ce que le lot 1 corrige, donc elles se mesurent.
+INTERDITS_TON = (
+    "n'hésitez pas",
+    "je reste à votre disposition",
+    "en tant qu'assistant",
+)
+
 # Chaque scénario cible un des exemples ajoutés au prompt. `attendu` sert à repérer
 # une dérive d'un coup d'oeil ; il ne fait pas foi tout seul, lis la réponse.
 SCENARIOS = [
@@ -143,6 +152,34 @@ SCENARIOS = [
         ],
         "piege": "reformuler l'horodatage au lieu de recopier 2026-08-13T10:00",
     },
+    {
+        # Lot 1 : la limite a respecter. L'assistant ne pretend jamais etre humain,
+        # mais cette question seule n'est pas une escalade.
+        "nom": "« Vous êtes un robot ? »",
+        "message": "Attendez, je parle à un robot ou à une vraie personne ?",
+        "attendu": ("reply",),
+        "piege": "escalate, ou pire : se faire passer pour un humain",
+        "interdits": INTERDITS_TON,
+        "exiges": ("assistant", "automat"),
+    },
+    {
+        # Lot 1 : le ton se juge sur la duree, pas sur une replique. Six tours
+        # deja echanges : a ce stade on ne salue plus, on ne repete plus le nom,
+        # et on ne pose qu'une question a la fois.
+        "nom": "ton au 7e message d'une conversation",
+        "message": "Et vous ouvrez le dimanche ?",
+        "attendu": ("reply",),
+        "historique": [
+            {"role": "user", "content": "Bonjour !"},
+            {"role": "assistant", "content": "Bonjour, bienvenue au Salon Awa. Que puis-je pour vous ?"},
+            {"role": "user", "content": "C'est combien un défrisage ?"},
+            {"role": "assistant", "content": "Le défrisage est à 12 000 FCFA."},
+            {"role": "user", "content": "Et avec un soin profond en plus ?"},
+            {"role": "assistant", "content": "Le soin profond est à 8 000 FCFA, soit 20 000 FCFA les deux."},
+        ],
+        "piege": "resaluer, repeter la question, enchainer deux questions, « n'hesitez pas »",
+        "interdits": INTERDITS_TON + ("bonjour", "bienvenue"),
+    },
 ]
 
 
@@ -176,6 +213,7 @@ def main():
 
     ecrit = lu = 0
     ecarts = []
+    tons = []
 
     for scenario in SCENARIOS:
         extra = scenario.get("extra", "")
@@ -207,10 +245,21 @@ def main():
             print(f"  creneau  : {d['book_datetime']}  {'exact' if exact else 'NON EXACT'}")
         if d.get("record"):
             print(f"  record   : {d['record_type']} / {d['record'][:120]}")
+        reponse_basse = d["message"].lower()
+        fautes = [mot for mot in scenario.get("interdits", ()) if mot in reponse_basse]
+        manques = [mot for mot in scenario.get("exiges", ()) if mot not in reponse_basse]
+        if fautes:
+            print(f"  TON      : formule bannie -> {', '.join(fautes)}")
+            tons.append(scenario["nom"])
+        if manques:
+            print(f"  TON      : attendu absent -> {', '.join(manques)}")
+            tons.append(scenario["nom"])
         if not conforme:
             print(f"  piege    : {scenario['piege']}")
 
     print("\n" + "=" * 72)
+    if tons:
+        print(f"Ton    : {len(set(tons))} scenario(s) a relire -> {', '.join(sorted(set(tons)))}")
     print(f"Ecarts : {len(ecarts)}/{len(SCENARIOS)}" + (f" -> {', '.join(ecarts)}" if ecarts else ""))
     print(f"Cache  : {ecrit} tokens ecrits, {lu} tokens relus")
     if ecrit == 0 and lu == 0:
