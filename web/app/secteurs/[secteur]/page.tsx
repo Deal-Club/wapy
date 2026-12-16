@@ -55,7 +55,7 @@ const CE_QUE_FAIT_L_ASSISTANT: { titre: string; texte: string }[] = [
   {
     titre: "Il vous passe la main dans les cas rares",
     texte:
-      "Une réclamation, un sujet sensible, un client qui demande explicitement à vous parler. Quand une information manque à la fiche, il ne vous dérange pas pour autant : il dit qu'il se renseigne.",
+      "Une réclamation, un sujet sensible, un client qui demande explicitement à vous parler. Quand une information manque à la fiche, il ne vous dérange pas pour autant : il dit qu'il n'a pas cette information.",
   },
 ];
 

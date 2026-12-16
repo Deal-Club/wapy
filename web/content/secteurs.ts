@@ -10,7 +10,7 @@ import type { Secteur } from "./types";
  * - il CONCLUT lui-même commandes, réservations et devis, les enregistre et
  *   NOTIFIE le responsable sans lui passer la main (brain.py:52-66, bot.py:142-160) ;
  * - il ne passe la main que dans les cas 3a-3d (brain.py:114-128) ; une information
- *   manquante ne déclenche PAS d'escalade, il dit qu'il se renseigne (brain.py:129-133) ;
+ *   manquante ne déclenche PAS d'escalade, il dit qu'il n'a pas cette information (brain.py:129-133) ;
  * - certaines capacités dépendent de l'abonnement (billing.py:34-64) : rendez-vous,
  *   notes vocales, lecture des justificatifs, connecteur, widget web.
  *
@@ -323,7 +323,7 @@ export const SECTEURS: Secteur[] = [
       },
       {
         q: "Comment traiter une demande de bourse ou un cas particulier ?",
-        r: "Écrivez une consigne qui vise cette situation et demande de transmettre : l'assistant la suivra et alertera le responsable. Sans consigne, une information absente ne déclenche pas de transfert, il répond simplement qu'il se renseigne.",
+        r: "Écrivez une consigne qui vise cette situation et demande de transmettre : l'assistant la suivra et alertera le responsable. Sans consigne, une information absente ne déclenche pas de transfert, il répond simplement qu'il n'a pas l'information.",
       },
       {
         q: "Peut-on améliorer ses réponses au fil des échanges ?",
@@ -405,7 +405,7 @@ export const SECTEURS: Secteur[] = [
       },
       {
         q: "Que répond-il sur les formalités de visa ?",
-        r: "Uniquement ce que vous avez écrit dans la fiche. Sur un point que vous n'avez pas renseigné, il ne devine pas : il dit qu'il se renseigne, ou renvoie vers le contact que vous avez indiqué pour ce type de question.",
+        r: "Uniquement ce que vous avez écrit dans la fiche. Sur un point que vous n'avez pas renseigné, il ne devine pas : il dit qu'il n'a pas cette information, ou renvoie vers le contact que vous avez indiqué pour ce type de question.",
       },
       {
         q: "Comment récupérer une demande complète du premier coup ?",

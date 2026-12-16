@@ -254,8 +254,9 @@ export default function PagePays({ params }: { params: { pays: string } }) {
               </p>
               <p className="mt-4 leading-relaxed text-muted">
                 Quand une information manque à la fiche, il ne vous dérange pas pour autant : il
-                dit qu&apos;il se renseigne, sans jamais avancer un prix ni une disponibilité
-                qu&apos;il n&apos;a pas. Ses réponses sont en français, la seule langue prévue à
+                dit qu&apos;il n&apos;a pas cette information et propose le contact inscrit dans
+                votre fiche, sans jamais avancer un prix ni une disponibilité qu&apos;il
+                n&apos;a pas. Ses réponses sont en français, la seule langue prévue à
                 ce jour.
               </p>
             </div>

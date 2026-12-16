@@ -102,7 +102,7 @@ const THEMATIQUES: Comparatif[] = [
         titre: "Ce que change un assistant qui lit votre fiche",
         paragraphes: [
           "Un assistant comme Wapy ne choisit pas un texte dans une liste : il lit la demande et compose sa réponse à partir de la fiche que vous remplissez, vos horaires, votre catalogue, vos tarifs, vos consignes. Il pose les questions qui manquent, confirme au client, enregistre la commande ou la réservation et vous envoie le récapitulatif.",
-          "Ses limites sont aussi nettes que ses capacités. Il répond en français, la seule langue prévue à ce jour. Quand une information manque à votre fiche, il ne vous dérange pas pour autant : il dit qu'il se renseigne et que quelqu'un reviendra vers le client, plutôt que d'avancer un prix ou une disponibilité qu'il n'a pas. Il ne vous passe la main que dans les cas rares où un humain est indispensable, une réclamation, un sujet sensible, ou un client qui demande explicitement à vous parler.",
+          "Ses limites sont aussi nettes que ses capacités. Il répond en français, la seule langue prévue à ce jour. Quand une information manque à votre fiche, il ne vous dérange pas pour autant : il dit qu'il n'a pas cette information et donne le contact de votre fiche, plutôt que d'avancer un prix ou une disponibilité qu'il n'a pas. Il ne vous passe la main que dans les cas rares où un humain est indispensable, une réclamation, un sujet sensible, ou un client qui demande explicitement à vous parler.",
           "Les deux approches ne s'excluent pas. Rien n'empêche de garder le message d'absence pour une fermeture annuelle et de confier le quotidien à un assistant : le compte WhatsApp reste le vôtre, l'assistant s'y connecte en scannant un QR code, sans changement de numéro ni migration de conversations.",
         ],
       },
@@ -217,7 +217,7 @@ const THEMATIQUES: Comparatif[] = [
         paragraphes: [
           "Wapy répond aux messages reçus sur le compte WhatsApp que vous utilisez déjà, à partir d'une fiche que vous remplissez : informations, catalogue, tarifs, consignes. Il mène la demande jusqu'au bout au lieu d'accuser réception, pose les questions qui manquent, confirme au client, enregistre la commande ou la réservation et vous envoie le récapitulatif. Il répond aussi sur le chat de votre site web, avec l'option prévue à cet effet.",
           "Il ne fait pas tout, et mieux vaut le savoir avant de payer. Ses réponses sont en français, la seule langue prévue à ce jour. Il ne passe pas par l'API officielle Meta : la connexion se fait en scannant un QR code depuis le compte existant, ce qui écarte l'envoi en nombre et les campagnes, et le bot ignore les groupes comme les diffusions. Il n'encaisse pas les paiements de vos clients : il communique les coordonnées Mobile Money de l'établissement, la transaction reste entre eux et vous.",
-          "Enfin, il ne vous alerte pas à la moindre hésitation. Si une information manque à la fiche, il répond qu'il se renseigne et que quelqu'un reviendra vers le client, plutôt que d'avancer un chiffre inventé. Le passage de main est réservé aux cas rares : réclamation, litige, sujet sensible, ou client qui demande explicitement une personne.",
+          "Enfin, il ne vous alerte pas à la moindre hésitation. Si une information manque à la fiche, il répond qu'il n'a pas cette information et donne le contact de votre fiche, plutôt que d'avancer un chiffre inventé. Le passage de main est réservé aux cas rares : réclamation, litige, sujet sensible, ou client qui demande explicitement une personne.",
         ],
       },
     ],
@@ -301,7 +301,7 @@ const THEMATIQUES: Comparatif[] = [
         titre: "Ce qu'un assistant conclut à 23h, et ce qu'il laisse au matin",
         paragraphes: [
           "À 23h, Wapy répond sur ce que votre fiche contient : la carte et les prix, les types de chambres, les prestations et leurs durées, les délais de livraison, les moyens de paiement acceptés. Il ne s'arrête pas à l'information : il prend la commande ou la demande de réservation, pose les questions qui manquent, confirme au client, enregistre la demande et vous envoie le récapitulatif. Avec l'option rendez-vous, il propose des créneaux calculés depuis vos horaires d'ouverture et la durée de créneau que vous fixez.",
-          "Ce qu'il laisse au matin est tout aussi net. Une réclamation, un litige ou un client qui demande explicitement à parler à quelqu'un déclenchent un passage de main : la conversation vous attend, et personne n'y répondra avant l'ouverture. Une information absente de la fiche ne le fait pas sonner chez vous non plus : il dit qu'il se renseigne et que quelqu'un reviendra vers le client, plutôt que d'inventer une disponibilité.",
+          "Ce qu'il laisse au matin est tout aussi net. Une réclamation, un litige ou un client qui demande explicitement à parler à quelqu'un déclenchent un passage de main : la conversation vous attend, et personne n'y répondra avant l'ouverture. Une information absente de la fiche ne le fait pas sonner chez vous non plus : il dit qu'il n'a pas cette information et donne le contact de votre fiche, plutôt que d'inventer une disponibilité.",
           "Deux autres limites méritent d'être connues avant la première nuit. Ses réponses sont en français, la seule langue prévue à ce jour, y compris face à un message écrit dans une autre langue. Et sans l'option de transcription, il n'écoute pas les notes vocales : il remercie le client et lui demande d'écrire sa demande en quelques mots.",
         ],
       },
@@ -351,7 +351,7 @@ const THEMATIQUES: Comparatif[] = [
       },
       {
         q: "Que se passe-t-il si le client pose une question imprévue ?",
-        r: "Si la fiche ne contient pas l'information et qu'aucune consigne ne la couvre, l'assistant répond qu'il se renseigne et que quelqu'un reviendra vers le client, ou pose une question de précision. Il n'invente ni prix ni disponibilité, et il ne vous réveille pas pour autant.",
+        r: "Si la fiche ne contient pas l'information et qu'aucune consigne ne la couvre, l'assistant répond qu'il n'a pas cette information et propose le contact de votre fiche, ou pose une question de précision. Il n'invente ni prix ni disponibilité, et il ne vous réveille pas pour autant.",
       },
       {
         q: "Un client mécontent à 2h du matin obtient-il une réponse ?",
@@ -416,7 +416,7 @@ const THEMATIQUES: Comparatif[] = [
         titre: "Le besoin n'est pas le même d'un métier à l'autre",
         paragraphes: [
           "Restaurants, boutiques et salons de beauté partagent le même rythme : les questions arrivent pendant le service ou pendant une pose, quand personne ne peut décrocher. Une carte, une taille disponible, la durée et le prix d'une prestation suffisent à y répondre, à condition que la fiche les contienne. Ici, un assistant qui répond seul rend plus de service qu'une boîte de réception partagée.",
-          "Hôtels, agences de voyage et traiteurs se jouent sur la comparaison : le client écrit à quatre établissements et réserve chez celui qui annonce un tarif clair et une disponibilité. Cliniques et pharmacies sont à l'opposé : les questions y touchent à la santé, et il vaut mieux un assistant qui dit se renseigner qu'un outil qui avance une disponibilité de produit qu'il n'a pas.",
+          "Hôtels, agences de voyage et traiteurs se jouent sur la comparaison : le client écrit à quatre établissements et réserve chez celui qui annonce un tarif clair et une disponibilité. Cliniques et pharmacies sont à l'opposé : les questions y touchent à la santé, et il vaut mieux un assistant qui dit ne pas savoir qu'un outil qui avance une disponibilité de produit qu'il n'a pas.",
           "Agences immobilières, écoles et centres de formation, artisans et garages automobiles ont en commun des demandes qui ne se règlent pas en un message : un bien à visiter, des frais de scolarité et un dossier d'inscription, un devis à chiffrer, un diagnostic à poser. Dans ces métiers, l'assistant sert surtout à recueillir ce qu'il faut pour rappeler utilement, plutôt qu'à conclure seul.",
           "Ce découpage vaut plus que n'importe quel classement général : un outil pensé pour des campagnes de notifications à grande échelle et un assistant qui répond aux messages reçus ne rendent pas le même service à un garage de quartier.",
         ],

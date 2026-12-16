@@ -55,7 +55,7 @@ export const PAYS: Pays[] = [
       },
       {
         q: "Le client sait-il qu'il parle à un assistant ?",
-        r: "Le ton reste celui de votre établissement, chaleureux et direct. L'assistant répond à partir de votre fiche et ne passe la main qu'en cas de réclamation ou de demande explicite de parler à quelqu'un. Si une information manque, il dit qu'il se renseigne au lieu d'inventer.",
+        r: "Le ton reste celui de votre établissement, chaleureux et direct. L'assistant répond à partir de votre fiche et ne passe la main qu'en cas de réclamation ou de demande explicite de parler à quelqu'un. Si une information manque, il dit qu'il n'a pas cette information au lieu d'inventer.",
       },
     ],
     secteursPhares: ["restaurant", "boutique", "salon-de-beaute"],
@@ -147,7 +147,7 @@ export const PAYS: Pays[] = [
     faq: [
       {
         q: "Wapy comprend-il un message qui mélange français et wolof ?",
-        r: "L'assistant répond en français, seule langue de réponse prévue à ce jour, y compris quand un mot ou une formule wolof se glisse dans la question. Il ne s'appuie que sur votre fiche : si l'information manque, il dit qu'il se renseigne plutôt que d'improviser une réponse.",
+        r: "L'assistant répond en français, seule langue de réponse prévue à ce jour, y compris quand un mot ou une formule wolof se glisse dans la question. Il ne s'appuie que sur votre fiche : si l'information manque, il dit qu'il n'a pas cette information plutôt que d'improviser une réponse.",
       },
       {
         q: "Beaucoup de mes clients envoient des notes vocales, comment cela se passe ?",
@@ -277,7 +277,7 @@ export const PAYS: Pays[] = [
       },
       {
         q: "Que fait Wapy lorsqu'il ne connaît pas la réponse ?",
-        r: "Il ne l'invente pas, c'est la première règle de son fonctionnement. Il dit qu'il se renseigne, ou propose le moyen de contact indiqué dans votre fiche. Il ne dérange le responsable que si le client insiste, ou si le sujet est une réclamation ou un litige.",
+        r: "Il ne l'invente pas, c'est la première règle de son fonctionnement. Il dit qu'il n'a pas cette information, ou propose le moyen de contact indiqué dans votre fiche. Il ne dérange le responsable que si le client insiste, ou si le sujet est une réclamation ou un litige.",
       },
       {
         q: "Dois-je changer ma façon de travailler pour utiliser l'assistant ?",

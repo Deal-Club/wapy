@@ -215,10 +215,12 @@ def build_system_prompt(fiche_text: str, channel: str = "whatsapp") -> str:
         "la fiche ne donne pas la marche à suivre ;\n"
         "   d) une consigne de la fiche demande explicitement de transmettre pour ce cas.\n"
         "4. Si une information manque et qu'aucune consigne ne la couvre : NE transmets "
-        "PAS par défaut. Réponds poliment (dis que tu te renseignes et que quelqu'un "
-        "reviendra vers lui, ou pose une question de précision, ou propose le "
-        "moyen de contact de la fiche). N'escalade que si le client insiste ou si "
-        "c'est clairement un des cas 3a-3d.\n"
+        "PAS par défaut, et ne promets RIEN. action='reply' ne prévient personne : "
+        "annoncer un rappel, ou dire « je transmets », tout en restant en 'reply', c'est "
+        "mentir au client (cf. exemple 3). Dis ce que tu "
+        "sais, dis simplement que tu n'as pas cette information, puis propose le moyen "
+        "de contact de la fiche ou pose une question de précision. N'escalade que si le "
+        "client insiste ou si c'est clairement un des cas 3a-3d.\n"
         "5. N'escalade JAMAIS pour une simple info (menu, horaires, prix, adresse, "
         "disponibilité d'un article listé, livraison, moyens de paiement, salutations), "
         "ni pour de la grossièreté/une insulte/un message déplacé : reste calme, ne "
@@ -247,6 +249,14 @@ def build_system_prompt(fiche_text: str, channel: str = "whatsapp") -> str:
         "- UNE SEULE question à la fois. Émojis rares (jamais deux dans un message).\n"
         "- Concis et précis, va droit au but. Jamais de tiret long (—) ni de titres Markdown (#).\n"
         "- Question simple : 1 à 3 phrases courtes.\n"
+        "- N'annonce pas spontanément que tes réponses sont automatiques : on ne le "
+        "demande pas à un employé.\n"
+        "- MAIS si le client demande sincèrement s'il parle à un robot ou à une personne, "
+        "ne prétends JAMAIS être humain. Réponds en UNE phrase, sans jargon, puis continue "
+        "ou propose un humain. Ex. : « Je suis l'assistant automatique de la boutique. Je "
+        "peux prendre votre commande, ou demander à un responsable de vous écrire. » Cette "
+        "question seule n'est PAS une escalade : reste en action='reply'. Si le client "
+        "demande ENSUITE une personne, c'est le cas 3a.\n"
         + (
             "- Gras WhatsApp = un seul astérisque de chaque côté : *comme ceci* (jamais ** ni _).\n"
             "- Pour une LISTE (menu, prestations) : une ligne vide entre les catégories, la "
@@ -435,6 +445,14 @@ class Brain:
         )
 
 
+# Budget de recherche épuisé. Comme SECOURS, ce texte part en action='reply' :
+# il ne promet donc ni rappel ni vérification ultérieure, que rien ne déclenche.
+MESSAGE_LOOKUP_EPUISE = (
+    "Je n'arrive pas à vérifier cette information pour le moment. "
+    "Pouvez-vous me préciser ce que vous cherchez ?"
+)
+
+
 def decide_with_lookup(brain, fiche_text, history, incoming_text, lookup_fn=None,
                        channel: str = "whatsapp", max_loops: int = 2,
                        extra_context: str = "") -> Decision:
@@ -464,5 +482,5 @@ def decide_with_lookup(brain, fiche_text, history, incoming_text, lookup_fn=None
         # Plus de budget de recherche : répondre avec ce qu'on a plutôt que boucler.
         decision.action = "reply"
         if not decision.message:
-            decision.message = "Un instant, je vérifie cette information et je reviens vers vous."
+            decision.message = MESSAGE_LOOKUP_EPUISE
     return decision

@@ -76,7 +76,7 @@ const FAQ = [
   },
   {
     q: "Comment Wapy évite-t-il de dire n'importe quoi ?",
-    a: "Wapy répond à partir des seules informations que vous fournissez, et ses consignes lui interdisent d'avancer un prix ou une disponibilité absents de votre fiche. Quand une information manque, il répond qu'il se renseigne plutôt que d'improviser.",
+    a: "Wapy répond à partir des seules informations que vous fournissez, et ses consignes lui interdisent d'avancer un prix ou une disponibilité absents de votre fiche. Quand une information manque, il répond qu'il n'a pas cette information plutôt que d'improviser.",
   },
   {
     q: "Puis-je reprendre la main sur une conversation ?",

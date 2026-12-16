@@ -19,7 +19,8 @@ import type { Ville } from "./types";
  * - commandes, réservations et devis CONCLUS par l'assistant, qui NOTIFIE le
  *   responsable sans lui passer la main (brain.py:52-66) ;
  * - passage de main limité aux cas 3a-3d (brain.py:114-128) ; une information
- *   manquante ne déclenche PAS d'escalade, l'assistant dit qu'il se renseigne
+ *   manquante ne déclenche PAS d'escalade et ne promet aucun rappel : l'assistant dit
+ *   qu'il n'a pas l'information et donne le contact de la fiche
  *   (brain.py:129-133) ;
  * - connexion du compte par QR code uniquement, aucun numéro saisi (wa.py:73-79) ;
  * - créneaux calculés depuis les horaires et la durée de créneau `slot_min`, jamais
@@ -103,7 +104,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Peut-il renseigner les prix pratiqués au marché Ouando ?",
-        r: "Uniquement les vôtres, saisis dans un tableau dont vous choisissez les colonnes. Il ne connait aucun cours extérieur et n'annonce jamais un montant absent de votre fiche : sur un article non renseigné, il dit qu'il se renseigne plutôt que d'avancer un chiffre.",
+        r: "Uniquement les vôtres, saisis dans un tableau dont vous choisissez les colonnes. Il ne connait aucun cours extérieur et n'annonce jamais un montant absent de votre fiche : sur un article non renseigné, il dit qu'il n'a pas cette information plutôt que d'avancer un chiffre.",
       },
       {
         q: "Mes fournisseurs m'écrivent sur le même numéro, vont-ils recevoir des réponses ?",
@@ -215,7 +216,7 @@ export const VILLES: Ville[] = [
     faq: [
       {
         q: "Mes clients sont de passage et veulent un prix tout de suite, est-ce tenable ?",
-        r: "C'est précisément ce que fait l'assistant : il répond à partir de votre tableau de prix, sans délai et sans vous solliciter. Sur un article que vous n'avez pas renseigné, il ne devine pas ; il dit qu'il se renseigne, ou propose le contact indiqué dans la fiche.",
+        r: "C'est précisément ce que fait l'assistant : il répond à partir de votre tableau de prix, sans délai et sans vous solliciter. Sur un article que vous n'avez pas renseigné, il ne devine pas ; il dit qu'il n'a pas cette information, ou propose le contact indiqué dans la fiche.",
       },
       {
         q: "Je fabrique sur mesure, peut-il en parler correctement ?",
@@ -349,7 +350,7 @@ export const VILLES: Ville[] = [
     faq: [
       {
         q: "Nos visiteurs demandent surtout des informations pratiques, cela suffit-il ?",
-        r: "C'est le cœur de son travail : horaires, adresse, tarifs, services inclus, tout ce que vous avez écrit. Sur une question que la fiche ne couvre pas, il ne brode pas : il dit qu'il se renseigne, ou renvoie vers le contact que vous avez indiqué.",
+        r: "C'est le cœur de son travail : horaires, adresse, tarifs, services inclus, tout ce que vous avez écrit. Sur une question que la fiche ne couvre pas, il ne brode pas : il dit qu'il n'a pas cette information, ou renvoie vers le contact que vous avez indiqué.",
       },
       {
         q: "Peut-il traiter les demandes de groupe des écoles et des séminaires ?",
@@ -397,7 +398,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Peut-il renseigner les horaires du port et les délais de transit ?",
-        r: "Uniquement ce que vous avez écrit : vos propres délais, vos horaires, vos conditions. Il n'a aucun accès à une information portuaire extérieure et n'en fabrique pas. Ce qu'il ignore, il dit qu'il se renseigne plutôt que de l'improviser.",
+        r: "Uniquement ce que vous avez écrit : vos propres délais, vos horaires, vos conditions. Il n'a aucun accès à une information portuaire extérieure et n'en fabrique pas. Ce qu'il ignore, il dit qu'il n'a pas cette information plutôt que de l'improviser.",
       },
       {
         q: "Des voyageurs écrivent en anglais depuis les navires, que se passe-t-il ?",
@@ -479,7 +480,7 @@ export const VILLES: Ville[] = [
     faq: [
       {
         q: "Nos horaires diffèrent entre le Plateau et les Almadies, comment les annoncer ?",
-        r: "Décrivez chaque adresse et ses horaires dans les informations de votre fiche, en texte libre. L'assistant reprend ce que vous avez écrit sans le simplifier. S'il manque une précision, il ne la fabrique pas : il dit qu'il se renseigne.",
+        r: "Décrivez chaque adresse et ses horaires dans les informations de votre fiche, en texte libre. L'assistant reprend ce que vous avez écrit sans le simplifier. S'il manque une précision, il ne la fabrique pas : il dit qu'il n'a pas cette information.",
       },
       {
         q: "Un patient demande un conseil médical, que fait l'assistant ?",
@@ -651,7 +652,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Que répond-il sur les activités de la Petite Côte que nous ne vendons pas ?",
-        r: "Rien qu'il n'ait lu dans votre fiche. Sur une activité extérieure que vous n'avez pas décrite, il ne se substitue pas à un office de tourisme : il dit qu'il se renseigne, ou renvoie vers le contact que vous avez indiqué.",
+        r: "Rien qu'il n'ait lu dans votre fiche. Sur une activité extérieure que vous n'avez pas décrite, il ne se substitue pas à un office de tourisme : il dit qu'il n'a pas cette information, ou renvoie vers le contact que vous avez indiqué.",
       },
       {
         q: "Nos employés écrivent sur le même numéro, comment éviter les réponses inutiles ?",
@@ -725,7 +726,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Une famille demande un aménagement de paiement, comment l'assistant réagit-il ?",
-        r: "Écrivez une consigne qui vise ce cas et demande de transmettre : il la suivra et vous alertera. Sans consigne, une information absente ne provoque pas de transfert ; il répond simplement qu'il se renseigne et poursuit l'échange.",
+        r: "Écrivez une consigne qui vise ce cas et demande de transmettre : il la suivra et vous alertera. Sans consigne, une information absente ne provoque pas de transfert ; il répond simplement qu'il n'a pas l'information et poursuit l'échange.",
       },
       {
         q: "Une urgence médicale arrive par message, est-elle traitée à part ?",
@@ -809,7 +810,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Nos prix suivent le cours des récoltes, comment éviter les erreurs ?",
-        r: "Tenez le tableau à jour : l'assistant reprend vos montants tels quels et n'annonce jamais un prix absent de la fiche. Sur un article dont le prix n'est pas renseigné, il ne l'estime pas, il dit qu'il se renseigne.",
+        r: "Tenez le tableau à jour : l'assistant reprend vos montants tels quels et n'annonce jamais un prix absent de la fiche. Sur un article dont le prix n'est pas renseigné, il ne l'estime pas, il dit qu'il n'a pas cette information.",
       },
       {
         q: "Plusieurs membres de la famille suivent le même commerce, est-ce gérable ?",
@@ -983,7 +984,7 @@ export const VILLES: Ville[] = [
       },
       {
         q: "Que fait-il d'une question à laquelle la fiche ne répond pas ?",
-        r: "Il ne l'invente pas. Il dit qu'il se renseigne et que quelqu'un reviendra vers la personne, pose une question de précision, ou propose le contact indiqué dans votre fiche. Il ne vous dérange que si le client insiste.",
+        r: "Il ne l'invente pas. Il dit qu'il n'a pas cette information, pose une question de précision, ou propose le contact indiqué dans votre fiche. Il ne promet pas qu'on rappellera, et il ne vous dérange que si le client insiste.",
       },
       {
         q: "Peut-on voir ce que l'assistant a mal compris ?",

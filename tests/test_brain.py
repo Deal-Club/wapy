@@ -335,3 +335,42 @@ def test_jamais_pretendre_etre_humain_sur_les_deux_canaux():
         assert "ne prétends jamais être humain" in low, canal
         assert "assistant automatique" in low, canal     # l'exemple de réponse
         assert "n'est pas une escalade" in low, canal
+
+
+# --- Lot 2 : ne plus promettre un rappel que personne ne fera ------------------
+#
+# `action='reply'` ne prévient personne : seul 'record' ou 'escalate' fait remonter
+# quelque chose. Une règle qui fait dire « quelqu'un reviendra vers vous » en
+# restant en 'reply' fabrique donc une promesse que rien ne tient. L'exemple 3 du
+# bloc EXEMPLES l'interdisait déjà ; la règle 4 disait encore le contraire.
+
+PROMESSES_INTERDITES = (
+    "quelqu'un reviendra",
+    "on vous rappelle",
+    "nous vous rappellerons",
+    "je reviens vers vous",
+)
+
+
+def test_le_prompt_ne_promet_aucun_rappel():
+    for canal in CANAUX:
+        low = build_system_prompt("x", canal).lower()
+        for promesse in PROMESSES_INTERDITES:
+            assert promesse not in low, f"{canal} : « {promesse} » est une promesse que 'reply' ne tient pas"
+
+
+def test_regle_4_dit_quoi_faire_a_la_place():
+    low = build_system_prompt("x").lower()
+    assert "ne promets" in low
+    assert "moyen de contact de la fiche" in low
+
+
+def test_aucun_message_de_secours_ne_promet_un_rappel():
+    """Les textes que le code envoie lui-même (secours, budget de recherche épuisé)
+    partent en action='reply' : ils ne doivent rien promettre non plus."""
+    from brain import brain as cerveau
+
+    textes = [Brain.SECOURS, cerveau.MESSAGE_LOOKUP_EPUISE]
+    for texte in textes:
+        for promesse in PROMESSES_INTERDITES:
+            assert promesse not in texte.lower(), texte

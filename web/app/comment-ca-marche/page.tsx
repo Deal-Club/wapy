@@ -91,7 +91,7 @@ const UNE_FOIS_EN_LIGNE: { Icone: LucideIcon; titre: string; texte: string }[] =
     Icone: UserRound,
     titre: "Il vous passe la main dans les cas rares",
     texte:
-      "Une réclamation, un sujet sensible, un client qui demande explicitement à vous parler, ou une consigne de votre fiche qui l'exige : l'assistant s'efface. Quand une information manque, il dit qu'il se renseigne plutôt que d'avancer un prix ou une disponibilité qu'il n'a pas.",
+      "Une réclamation, un sujet sensible, un client qui demande explicitement à vous parler, ou une consigne de votre fiche qui l'exige : l'assistant s'efface. Quand une information manque, il dit qu'il n'a pas cette information plutôt que d'avancer un prix ou une disponibilité qu'il n'a pas.",
   },
   {
     Icone: Reply,

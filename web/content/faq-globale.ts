@@ -39,7 +39,7 @@ export const FAQ_GLOBALE: QuestionReponse[] = [
   },
   {
     q: "Que fait l'assistant quand une information lui manque ?",
-    r: "Il répond qu'il se renseigne et que quelqu'un reviendra vers le client, ou il pose une question de précision, ou il propose le moyen de contact inscrit dans votre fiche. Une information absente ne provoque pas de transfert automatique vers vous.",
+    r: "Il dit qu'il n'a pas cette information, puis il propose le moyen de contact inscrit dans votre fiche ou pose une question de précision. Il ne promet pas de rappel : une réponse de l'assistant ne vous alerte pas, et une information absente ne provoque pas de transfert automatique vers vous.",
   },
   {
     q: "Dans quels cas un humain reprend-il la conversation ?",

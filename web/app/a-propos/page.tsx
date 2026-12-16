@@ -100,7 +100,7 @@ const LIMITES = [
   "Il ne répond qu'en français, y compris à un message écrit dans une autre langue.",
   "Il ne passe pas par l'interface professionnelle officielle de Meta : ni campagne, ni diffusion, ni envoi en nombre.",
   "Il n'encaisse pas les paiements de vos clients. Il peut indiquer le moyen de paiement de votre fiche et noter qu'un justificatif reste à vérifier.",
-  "Il ne sait rien que votre fiche ne contienne. Une information absente ne s'invente pas : il dit qu'il se renseigne.",
+  "Il ne sait rien que votre fiche ne contienne. Une information absente ne s'invente pas : il dit qu'il n'a pas cette information.",
   "Ses consignes de rédaction sont des instructions données à un modèle de langage, pas un verrou : elles orientent ses réponses, elles ne les décident pas caractère par caractère.",
   "Il ne remplace pas un humain sur une réclamation, un litige ou un sujet sensible : dans ces cas, il vous passe la main.",
 ];
