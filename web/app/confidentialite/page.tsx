@@ -4,12 +4,7 @@ import { SITE_URL } from "@/lib/site";
 import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import FilAriane from "@/components/gabarit/FilAriane";
-
-// Doit rester égal à RETENTION_CONVERSATIONS_JOURS_DEFAUT (saas/health.py) : la
-// page annonce une durée que la purge applique vraiment. Un test verrouille
-// l'égalité, pour qu'une durée changée dans le code ne laisse pas ici un chiffre
-// faux, qui est un engagement non tenu.
-export const RETENTION_CONVERSATIONS_JOURS = 365;
+import { RETENTION_CONVERSATIONS_JOURS } from "@/lib/retention";
 
 const CONTACT = "contact@wapy.pro";
 

@@ -16,6 +16,18 @@ const MODELS = [
   { id: "claude-opus-5", label: "Opus 5 (max qualité)" },
 ];
 
+// Coût IA du mois, en francs CFA. `cout_ia_xof` est un nombre à deux décimales :
+// arrondi au franc, parce qu'un centime de franc CFA n'existe pas et que la
+// colonne se lit d'un coup d'oeil. Un établissement sans appel du mois affiche
+// un tiret, pas « 0 » : l'absence de donnée et une dépense nulle ne se lisent
+// pas pareil.
+function coutIa(xof: number | undefined): string {
+  if (xof === undefined || xof === null) return "—";
+  if (xof === 0) return "0 F";
+  if (xof < 1) return "< 1 F";
+  return `${Math.round(xof).toLocaleString("fr-FR")} F`;
+}
+
 export default function Admin() {
   const router = useRouter();
   const [tenants, setTenants] = useState<any[]>([]);
@@ -123,6 +135,10 @@ export default function Admin() {
               <th className="p-2">WhatsApp</th>
               <th className="p-2">Vu (WORKING)</th>
               <th className="p-2">Reçus / Envoyés</th>
+              {/* Coût IA du mois : l'API le renvoie (app.py, cout_ia_xof) mais
+                  l'écran ne l'affichait pas. Un volume de messages ne dit rien de
+                  la marge : un message Opus coûte cinq fois un message Haiku. */}
+              <th className="p-2">Coût IA (mois)</th>
               <th className="p-2">Modèle</th>
               <th className="p-2">Plan</th>
               <th className="p-2">Statut</th>
@@ -141,6 +157,7 @@ export default function Admin() {
                 <td className="p-2"><span className={`pill ${badge(t.wa_status)}`}>{t.wa_status}</span></td>
                 <td className="p-2 text-xs text-muted">{ago(t.last_seen)}</td>
                 <td className="p-2 text-muted">{t.messages_in} / {t.messages_out}</td>
+                <td className="p-2 tabular-nums text-muted">{coutIa(t.cout_ia_xof)}</td>
                 <td className="p-2">
                   <select className="input py-1 text-xs" value={t.model} onChange={(e) => patch(t.id, "wapy_model", e.target.value)}>
                     {MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}

@@ -20,14 +20,22 @@ import os
 from saas import models
 
 # Tarifs publics Anthropic, en dollars par million de tokens (entrée, sortie).
+# Relevés sur https://platform.claude.com/docs/en/about-claude/pricing.
 #
-# Sonnet 5 est au tarif de liste (3/15) et NON au tarif promotionnel (2/10) en
-# vigueur jusqu'au 31/08/2026 : une prévision de marge doit se faire sur le prix
-# qu'on paiera, pas sur celui qu'on paie ce mois-ci.
+# Sonnet 5 est à 2/10 : la hausse à 3/15 annoncée pour le 01/09/2026 a été
+# annulée, le tarif de liste EST 2/10. Garder 3/15 « par prudence » n'était pas
+# prudent : `modele_effectif` dégrade le cerveau dès que le coût du mois dépasse
+# le plafond du plan, donc surestimer dégrade un modèle qui n'avait pas à l'être.
 TARIFS = {
     "claude-haiku-4-5-20251001": (1.0, 5.0),
     "claude-haiku-4-5": (1.0, 5.0),
-    "claude-sonnet-5": (3.0, 15.0),
+    # Haiku 5.5 : 0,10/0,50 jusqu'à 100 000 tokens de prompt, 0,50/2,50 au-delà.
+    # Nos prompts tournent autour de 5 000 tokens (fiche + exemples + historique
+    # borné à 20 messages), donc le premier palier. Un jour où une fiche
+    # dépasserait 100 000 tokens, ce tarif sous-estimerait d'un facteur 5.
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-sonnet-5": (2.0, 10.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
@@ -40,6 +48,12 @@ TARIF_PAR_DEFAUT = (5.0, 25.0)
 # le TTL d'une heure retenu par `brain.CACHE_TTL` (1,25x seulement en TTL 5 min).
 MULT_CACHE_LECTURE = 0.1
 MULT_CACHE_ECRITURE = 2.0
+# Exceptions : Sonnet 5.5 relit son cache à 0,05x l'entrée (0,10 $ le million
+# contre 2 $), et non 0,1x. Sur un prompt mis en cache, la lecture est le gros du
+# volume : appliquer 0,1x le facturerait du simple au double.
+MULT_CACHE_LECTURE_PAR_MODELE = {
+    "claude-sonnet-5-5": 0.05,
+}
 
 
 def taux_xof() -> float:
@@ -53,9 +67,10 @@ def taux_xof() -> float:
 def cout_micro_usd(modele: str, conso: dict) -> int:
     """Coût d'un appel en micro-dollars, à partir des compteurs `usage` de l'API."""
     entree, sortie = TARIFS.get(modele, TARIF_PAR_DEFAUT)
+    mult_lecture = MULT_CACHE_LECTURE_PAR_MODELE.get(modele, MULT_CACHE_LECTURE)
     usd = (
         conso.get("entree", 0) * entree
-        + conso.get("cache_lecture", 0) * entree * MULT_CACHE_LECTURE
+        + conso.get("cache_lecture", 0) * entree * mult_lecture
         + conso.get("cache_ecriture", 0) * entree * MULT_CACHE_ECRITURE
         + conso.get("sortie", 0) * sortie
     ) / 1_000_000

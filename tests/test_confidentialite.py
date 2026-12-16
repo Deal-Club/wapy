@@ -8,7 +8,9 @@ import re
 
 from saas import health
 
-PAGE = pathlib.Path(__file__).resolve().parents[1] / "web" / "app" / "confidentialite" / "page.tsx"
+RACINE = pathlib.Path(__file__).resolve().parents[1]
+PAGE = RACINE / "web" / "app" / "confidentialite" / "page.tsx"
+CONSTANTE = RACINE / "web" / "lib" / "retention.ts"
 
 
 def _texte():
@@ -16,9 +18,12 @@ def _texte():
 
 
 def test_la_duree_publiee_est_celle_de_la_purge():
-    m = re.search(r"export const RETENTION_CONVERSATIONS_JOURS = (\d+);", _texte())
-    assert m, "la page ne publie plus la durée sous forme de constante"
+    source = io.open(CONSTANTE, encoding="utf-8").read()
+    m = re.search(r"export const RETENTION_CONVERSATIONS_JOURS = (\d+);", source)
+    assert m, "web/lib/retention.ts ne publie plus la durée"
     assert int(m.group(1)) == health.RETENTION_CONVERSATIONS_JOURS_DEFAUT
+    # Et la page affiche bien cette constante, pas un chiffre recopié.
+    assert "{RETENTION_CONVERSATIONS_JOURS}" in _texte()
 
 
 def test_la_page_decrit_le_traitement_des_notes_vocales():

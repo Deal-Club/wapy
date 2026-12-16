@@ -52,6 +52,45 @@ def test_tous_les_modeles_vendus_ont_un_tarif():
     assert {m for m in vendus if m} <= set(costs.TARIFS)
 
 
+# --- Tarifs publics (verifies sur la page de prix Anthropic) ----------------
+
+def test_tarif_de_sonnet_5_au_prix_reel():
+    """La hausse de Sonnet 5 a 3/15 a ete annulee : le tarif est 2/10 par million.
+    Surestimer n'est pas prudent ici, c'est fausser la marge dans l'autre sens et
+    degrader un modele qui n'avait pas a l'etre (cf. modele_effectif)."""
+    assert costs.TARIFS["claude-sonnet-5"] == (2.0, 10.0)
+
+
+def test_les_modeles_5_5_sont_tarifes():
+    assert costs.TARIFS["claude-haiku-5-5"] == (0.10, 0.50)
+    assert costs.TARIFS["claude-sonnet-5-5"] == (2.0, 10.0)
+
+
+def test_sonnet_5_5_lit_son_cache_a_0_05x():
+    """Sonnet 5.5 relit son cache a 0,05x l'entree, pas 0,1x comme les autres :
+    0,10 $ le million contre 2 $ en entree. Appliquer 0,1x surfacturerait du
+    simple au double la part la plus volumineuse d'un appel mis en cache."""
+    conso = {"entree": 0, "cache_lecture": 1_000_000, "sortie": 0, "cache_ecriture": 0}
+    assert costs.cout_micro_usd("claude-sonnet-5-5", conso) == 100_000
+    # Les autres gardent 0,1x.
+    assert costs.cout_micro_usd("claude-sonnet-5", conso) == 200_000
+    assert costs.cout_micro_usd("claude-haiku-5-5", conso) == 10_000
+
+
+def test_les_couts_deja_enregistres_ne_sont_pas_reecrits():
+    """Un tarif corrige ne retouche pas l'historique : une ligne de cout est un
+    releve date, pas une estimation a rejouer."""
+    s = _session()
+    t = _tenant(s)
+    costs.enregistrer(s, t.id, "brain", "claude-sonnet-5", {"entree": 1_000_000})
+    avant = s.query(models.AiCost).first().cost_micro_usd
+    costs.enregistrer(s, t.id, "brain", "claude-sonnet-5", {"entree": 1_000_000})
+    ligne = s.query(models.AiCost).first()
+    # La deuxieme ligne s'ajoute au nouveau tarif, la premiere reste telle quelle.
+    assert ligne.cost_micro_usd == avant * 2
+    assert avant == 2_000_000
+
+
 # --- Imputation ------------------------------------------------------------
 
 def test_enregistrer_cumule_et_ventile_par_tache():

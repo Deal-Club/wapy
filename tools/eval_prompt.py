@@ -24,6 +24,7 @@ les fiches sont des fixtures, pour que deux exécutions soient comparables.
 import argparse
 import os
 import sys
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -53,6 +54,7 @@ if not os.environ.get("ANTHROPIC_API_KEY"):
 
 import anthropic  # noqa: E402
 from brain import brain as cerveau  # noqa: E402
+from saas.costs import cout_micro_usd  # noqa: E402
 
 # Fiche d'un petit tenant : c'est le profil Starter, celui qui était sous le seuil
 # de cache. La garder petite est le point du test, ne pas l'étoffer.
@@ -201,6 +203,13 @@ def main():
     parseur = argparse.ArgumentParser()
     parseur.add_argument("--modele", default="claude-haiku-4-5-20251001")
     parseur.add_argument("--sans-exemples", action="store_true")
+    # Haiku 5.5 reflechit par defaut (reflexion adaptative) et ses jetons de
+    # reflexion comptent dans max_tokens : avec le plafond de production (1024),
+    # le JSON peut etre tronque avant d'avoir commence. `--effort` permet de
+    # comparer a reflexion reduite, `--max-tokens` de voir si le plafond est
+    # bien la cause.
+    parseur.add_argument("--effort", default="", help="none|low|medium|high (modeles 5.5)")
+    parseur.add_argument("--max-tokens", type=int, default=1024)
     args = parseur.parse_args()
 
     if args.sans_exemples:
@@ -214,23 +223,55 @@ def main():
     ecrit = lu = 0
     ecarts = []
     tons = []
+    tronques = []
+    temps = []
+    conso_totale = {"entree": 0, "sortie": 0, "cache_lecture": 0, "cache_ecriture": 0}
 
     for scenario in SCENARIOS:
         extra = scenario.get("extra", "")
         historique = scenario.get("historique", [])
+        sortie = {"format": {"type": "json_schema", "schema": cerveau.DECISION_SCHEMA}}
+        if args.effort:
+            sortie["effort"] = args.effort
+        debut = time.monotonic()
         reponse = client.messages.create(
             model=args.modele,
-            max_tokens=1024,
+            max_tokens=args.max_tokens,
             system=cerveau.build_system_blocks(FICHE_SALON, "whatsapp", extra),
             messages=cerveau.build_messages(historique, scenario["message"], extra),
-            output_config={"format": {"type": "json_schema", "schema": cerveau.DECISION_SCHEMA}},
+            output_config=sortie,
         )
+        secondes = time.monotonic() - debut
+        temps.append(secondes)
         import json
-        texte = next(b.text for b in reponse.content if b.type == "text")
-        d = json.loads(texte)
+        # TOUS les blocs de texte, comme le fait `brain._appel` : sur un modele a
+        # reflexion adaptative, le premier bloc peut etre un bloc de reflexion, et
+        # `next(...)` leverait StopIteration au lieu de montrer le probleme.
+        texte = "".join(b.text for b in reponse.content if getattr(b, "type", "") == "text")
+        arret = getattr(reponse, "stop_reason", "")
+        try:
+            d = json.loads(texte)
+        except (json.JSONDecodeError, TypeError):
+            tronques.append(scenario["nom"])
+            print(f"\n[ECHEC] {scenario['nom']}")
+            print(f"  arret    : {arret}   (JSON illisible, {len(texte)} car. de texte)")
+            print(f"  brut     : {texte[:200]!r}")
+            entree, creation, lecture = _usage(reponse)
+            ecrit += creation
+            lu += lecture
+            conso_totale["entree"] += entree
+            conso_totale["cache_ecriture"] += creation
+            conso_totale["cache_lecture"] += lecture
+            conso_totale["sortie"] += getattr(reponse.usage, "output_tokens", 0) or 0
+            ecarts.append(scenario["nom"])
+            continue
         entree, creation, lecture = _usage(reponse)
         ecrit += creation
         lu += lecture
+        conso_totale["entree"] += entree
+        conso_totale["cache_ecriture"] += creation
+        conso_totale["cache_lecture"] += lecture
+        conso_totale["sortie"] += getattr(reponse.usage, "output_tokens", 0) or 0
 
         conforme = d["action"] in scenario["attendu"]
         if not conforme:
@@ -258,6 +299,19 @@ def main():
             print(f"  piege    : {scenario['piege']}")
 
     print("\n" + "=" * 72)
+    micro = cout_micro_usd(args.modele, conso_totale)
+    n = len(SCENARIOS)
+    if temps:
+        temps_tries = sorted(temps)
+        median = temps_tries[len(temps_tries) // 2]
+        print(f"Temps  : {sum(temps) / len(temps):.2f} s en moyenne, "
+              f"mediane {median:.2f} s, max {max(temps):.2f} s")
+    print(f"Cout   : {micro / 1e6:.4f} $ pour {n} reponses "
+          f"-> {micro / n / 1e6:.6f} $ par reponse "
+          f"({conso_totale['entree']} entree, {conso_totale['sortie']} sortie, "
+          f"{conso_totale['cache_lecture']} relus, {conso_totale['cache_ecriture']} ecrits)")
+    if tronques:
+        print(f"JSON   : {len(tronques)} reponse(s) illisible(s) -> {', '.join(tronques)}")
     if tons:
         print(f"Ton    : {len(set(tons))} scenario(s) a relire -> {', '.join(sorted(set(tons)))}")
     print(f"Ecarts : {len(ecarts)}/{len(SCENARIOS)}" + (f" -> {', '.join(ecarts)}" if ecarts else ""))
