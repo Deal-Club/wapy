@@ -274,7 +274,7 @@ export default function PageTarifs() {
           <TableauComparatif
             colonnes={COLONNES_TARIFS}
             lignes={lignesTarifs(PLANS)}
-            legende="Composition des plans relevée sur la plateforme le 11 août 2026. La colonne Tarif reste vide de montant tant que la grille n'est pas arrêtée."
+            legende="Composition des plans relevée sur la plateforme le 11 août 2026. La colonne Tarif donne l'abonnement mensuel en francs CFA, hors options."
           />
         </SectionGuide>
 

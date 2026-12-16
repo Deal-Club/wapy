@@ -67,7 +67,7 @@ export const FAQ_GLOBALE: QuestionReponse[] = [
   },
   {
     q: "Combien coûte Wapy ?",
-    r: "L'essai dure trente jours et n'engage à rien. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses. Les montants ne sont pas encore publiés sur ce site.",
+    r: "L'essai dure trente jours et n'engage à rien. Ensuite, l'abonnement est mensuel et facturé en francs CFA, réparti en trois plans qui se distinguent par les fonctions incluses. Le montant de chaque plan, et celui des options qui s'y ajoutent, est publié sur la page Tarifs.",
   },
   {
     q: "Peut-on empêcher l'assistant de répondre à certains numéros ?",

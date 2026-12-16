@@ -464,7 +464,11 @@ const THEMATIQUES: Comparatif[] = [
       },
       {
         q: "Faut-il passer par l'API officielle WhatsApp Business ?",
-        r: "Seulement si vous envoyez des messages en nombre. Botnation AI repose dessus et LAfricaMobile propose de l'intégrer. Wapy s'en passe : la connexion se fait en scannant un QR code depuis le compte existant, sans coût de message ajouté par Meta, mais sans campagne possible.",
+        r: "C'est la voie prévue par Meta : elle ouvre les envois en nombre et place votre numéro dans un cadre reconnu. Botnation AI repose dessus, LAfricaMobile propose de l'intégrer. Wapy s'en passe, par QR code depuis le compte existant : pas de coût par message, mais pas de campagne, et pas ce cadre officiel.",
+      },
+      {
+        q: "La connexion par QR code peut-elle faire bloquer mon numéro ?",
+        r: "C'est un risque réel. Scanner un QR code connecte un logiciel non officiel à votre compte, ce que les conditions de WhatsApp interdisent : Meta peut restreindre ou bloquer le numéro, surtout s'il envoie des messages non sollicités. Wapy ne fait que répondre, le profil le moins exposé, mais aucun outil connecté ainsi ne peut vous le garantir.",
       },
       {
         q: "Peut-on payer son abonnement en francs CFA ?",
@@ -560,12 +564,16 @@ const NUANCES: Record<string, Nuance> = {
       "Botnation AI est un éditeur français de chatbots no-code dont la solution repose sur l'API officielle WhatsApp Business. Wapy se connecte au compte existant par QR code, répond en français depuis votre fiche, et facture en francs CFA.",
     avantages: [
       // pointsForts[1] (API officielle), pointsForts[2] (hébergement et RGPD).
+      // L'hébergement n'est plus présenté comme un manque : /confidentialite
+      // annonce un serveur dédié en Europe. Ce qui nous manque face à Botnation
+      // AI est l'engagement RGPD écrit, pas la localisation. Un test compare les
+      // deux pages.
       // « la voie prévue par Meta, celle qui ouvre les envois en nombre » est un
       // énoncé général sur l'API officielle de Meta, hors périmètre de
       // `concurrents.ts` : il n'attribue à Botnation AI rien de plus que son
       // pointsForts[1]. Ne pas en déduire une capacité de campagnes, qui n'est
       // documentée nulle part dans sa fiche.
-      "Botnation AI apporte deux choses que Wapy n'a pas. D'abord l'API officielle WhatsApp Business, sur laquelle repose sa solution selon la FAQ de l'éditeur : c'est la voie prévue par Meta, celle qui ouvre les envois en nombre. Ensuite un engagement écrit sur l'hébergement, avec des données « hébergées sur notre plateforme, sous juridiction française et européenne » et une conformité RGPD annoncée. Nous ne publions pas d'engagement équivalent.",
+      "Botnation AI apporte deux choses que Wapy n'a pas. D'abord l'API officielle WhatsApp Business, sur laquelle repose sa solution selon la FAQ de l'éditeur : c'est la voie prévue par Meta, celle qui ouvre les envois en nombre et qui met votre numéro dans un cadre reconnu. Ensuite une conformité RGPD annoncée et une juridiction française revendiquée, avec des données « hébergées sur notre plateforme, sous juridiction française et européenne ». De notre côté, notre page Confidentialité indique un serveur dédié situé en Europe, mais nous ne publions pas d'engagement de conformité RGPD au même niveau de détail.",
       // pointsForts[0] (adresse et support français), pointsForts[3] (entrée
       // gratuite), pointsForts[4] (multi-canal).
       "L'éditeur est établi en France, avec une adresse à Paris et une ligne de support français publiées sur son site. Sa formule d'entrée est gratuite pour créer et tester avant tout abonnement, et son chatbot se déploie au-delà de WhatsApp, sur Messenger, Instagram et site web. Une entreprise qui reçoit ses messages sur plusieurs réseaux y trouvera une couverture que Wapy n'offre pas.",
@@ -573,11 +581,11 @@ const NUANCES: Record<string, Nuance> = {
     contrepartie:
       "Wapy ne passe pas par l'API officielle Meta : la connexion se fait en scannant un QR code depuis le compte WhatsApp existant, sans changement de numéro. Cela évite le coût par message facturé par Meta, mais écarte l'envoi en nombre et les campagnes, et le bot ignore les groupes comme les diffusions. Il répond en français uniquement, sur WhatsApp et, avec l'option prévue, sur le chat de votre site web. Ni Messenger ni Instagram ne sont couverts.",
     trancher:
-      "Si l'API officielle ou un engagement écrit sur l'hébergement en Europe font partie de vos exigences, Botnation AI y répond et Wapy non. Si vous voulez surtout que les messages reçus obtiennent une vraie réponse, en francs CFA et sans coût par message, la question se pose dans l'autre sens.",
+      "Si l'API officielle ou un engagement RGPD détaillé font partie de vos exigences, Botnation AI y répond plus complètement que nous. L'hébergement, lui, est en Europe des deux côtés. Si vous voulez surtout que les messages reçus obtiennent une vraie réponse, en francs CFA et sans coût par message, la question se pose dans l'autre sens.",
     faq: [
       {
         q: "Botnation AI convient-il mieux que Wapy dans certains cas ?",
-        r: "Oui. Sa solution repose sur l'API officielle WhatsApp Business, et il annonce des données hébergées sous juridiction française et européenne avec une conformité RGPD. Si l'API officielle ou cet engagement d'hébergement figurent dans votre cahier des charges, il y répond, pas nous.",
+        r: "Oui. Sa solution repose sur l'API officielle WhatsApp Business, et il annonce des données hébergées sous juridiction française et européenne avec une conformité RGPD. Nos serveurs sont eux aussi en Europe, mais nous ne publions pas d'engagement RGPD aussi détaillé : si c'est une exigence de votre cahier des charges, il y répond mieux que nous.",
       },
       {
         q: "Wapy utilise-t-il l'API officielle WhatsApp Business ?",

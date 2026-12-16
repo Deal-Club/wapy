@@ -677,7 +677,7 @@ export default function Landing() {
               Wapy est né d&apos;un constat simple : on perd des ventes parce qu&apos;on ne répond pas assez vite sur WhatsApp. Pas par négligence — parce qu&apos;on est en train de servir un client, de couper des cheveux, de conduire.
             </p>
             <p className="mt-3 text-muted">
-              L&apos;assistant répond à partir de vos seules informations. Quand il ne sait pas, il le dit et vous passe la main, plutôt que d&apos;inventer une réponse qui vous coûterait le client.
+              L&apos;assistant répond à partir de vos seules informations. Quand il ne sait pas, il le dit et donne le contact inscrit dans votre fiche, plutôt que d&apos;inventer une réponse qui vous coûterait le client. Il ne vous passe la main que pour une réclamation, un sujet sensible ou un client qui demande à vous parler.
             </p>
             <ul className="mt-5 space-y-2.5 text-sm">
               {[
