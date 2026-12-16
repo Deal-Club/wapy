@@ -5,6 +5,12 @@ import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import FilAriane from "@/components/gabarit/FilAriane";
 
+// Doit rester égal à RETENTION_CONVERSATIONS_JOURS_DEFAUT (saas/health.py) : la
+// page annonce une durée que la purge applique vraiment. Un test verrouille
+// l'égalité, pour qu'une durée changée dans le code ne laisse pas ici un chiffre
+// faux, qui est un engagement non tenu.
+export const RETENTION_CONVERSATIONS_JOURS = 365;
+
 const CONTACT = "contact@wapy.pro";
 
 export const metadata: Metadata = {
@@ -74,12 +80,29 @@ export default function Confidentialite() {
             <li><strong>WhatsApp / Meta</strong> : le canal par lequel transitent les messages.</li>
             <li><strong>Hébergeur</strong> : la plateforme est hébergée sur un serveur dédié, en Europe.</li>
           </ul>
+          <p>
+            <strong>Notes vocales.</strong> Les notes vocales reçues sur WhatsApp sont transcrites sur notre
+            propre serveur, par un logiciel de reconnaissance vocale installé dessus : le fichier audio n&apos;est
+            envoyé à aucun service de transcription tiers. Seul le texte obtenu est ensuite traité comme un message
+            écrit, et suit donc le même chemin que les autres messages, Anthropic compris. L&apos;audio lui-même
+            n&apos;est pas conservé après la transcription.
+          </p>
 
           <h2>4. Durée de conservation</h2>
           <p>
             Nous conservons vos données tant que votre compte est actif. À la fermeture du compte, ou sur demande,
             nous supprimons ou anonymisons vos données dans un délai raisonnable, sauf obligation légale de
             conservation. Des sauvegardes chiffrées peuvent subsister quelques jours avant purge automatique.
+          </p>
+          <p>
+            Pour les <strong>conversations des clients</strong> (messages WhatsApp, messages du chat du site,
+            alertes envoyées au responsable), la durée est bornée : elles sont supprimées automatiquement
+            <strong> au-delà de {RETENTION_CONVERSATIONS_JOURS} jours</strong>, par une purge qui tourne chaque
+            heure et travaille sur la date de chaque message. Trois choses y échappent, volontairement : les
+            demandes enregistrées pour l&apos;établissement (réservations, commandes, paiements), qui relèvent de
+            sa gestion ; les passages de main auxquels personne n&apos;a encore répondu ; et le fait qu&apos;un
+            client ait demandé à ne plus être contacté, que nous gardons sans limite de durée, précisément pour
+            continuer à le respecter.
           </p>
 
           <h2>5. Sécurité</h2>

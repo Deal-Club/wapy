@@ -194,12 +194,93 @@ def send_booking_reminders(session_factory, wa_module) -> int:
 # déclarée, et la table d'idempotence des messages n'avait aucune borne.
 
 RETENTION_INCIDENTS_JOURS = 30
+# Conversations : la table qui grossit le plus vite, et la seule qui contienne ce
+# que les clients ont écrit. 365 jours par défaut, 0 = conservation sans limite.
+# Lue à chaque passage (pas au chargement) : changer la durée ne demande qu'un
+# redémarrage du conteneur, et les tests peuvent la faire varier.
+RETENTION_CONVERSATIONS_JOURS_DEFAUT = 365
+# La suppression est DÉFINITIVE : par défaut l'entretien compte sans supprimer.
+# Il faut poser RETENTION_SIMULATION=0 pour que la purge agisse vraiment.
+SIMULATION_PAR_DEFAUT = "1"
+# Taille d'un lot de suppression. Un DELETE sur un an de conversations verrouille
+# la table le temps qu'il dure ; on valide lot par lot pour laisser passer le
+# trafic entre deux.
+LOT_PURGE = 500
 # Idempotence des messages entrants : les rejeux de webhook arrivent dans la
 # minute, pas dans le mois. On garde les derniers, par identifiant croissant.
 MESSAGES_TRAITES_MAX = 20_000
 ENTRETIEN_TOUTES_LES = 3600.0
 
 _dernier_entretien = 0.0
+
+
+def retention_conversations_jours() -> int:
+    """Durée de conservation des conversations, en jours. 0 = désactivé."""
+    try:
+        return int(os.environ.get("RETENTION_CONVERSATIONS_JOURS",
+                                  RETENTION_CONVERSATIONS_JOURS_DEFAUT))
+    except ValueError:
+        return RETENTION_CONVERSATIONS_JOURS_DEFAUT
+
+
+def simulation() -> bool:
+    """Vrai tant que personne n'a posé RETENTION_SIMULATION=0."""
+    return os.environ.get("RETENTION_SIMULATION", SIMULATION_PAR_DEFAUT).strip() not in ("0", "false", "non", "")
+
+
+def _purger_par_lots(s, modele, condition, simule: bool) -> int:
+    """Supprime par lots bornés les lignes qui vérifient `condition`.
+
+    En simulation, compte et ne supprime rien : un seul COUNT suffit, sans lots.
+    """
+    if simule:
+        return s.query(modele).filter(condition).count()
+    total = 0
+    while True:
+        ids = [r[0] for r in s.query(modele.id).filter(condition).limit(LOT_PURGE).all()]
+        if not ids:
+            return total
+        total += (
+            s.query(modele)
+            .filter(modele.id.in_(ids))
+            .delete(synchronize_session=False)
+        )
+        s.commit()
+
+
+def purger_conversations(s, jours: int, simule: bool) -> dict:
+    """Purge ce qui a dépassé la durée de conservation des conversations.
+
+    Emporte, à la même ancienneté : les messages WhatsApp (`conversations`), les
+    messages du chat du site (`webchat_messages`) puis les sessions devenues vides,
+    les alertes au personnel et les passages de main RÉSOLUS.
+
+    N'emporte PAS, et c'est délibéré :
+    - `conv_state` : il porte les refus de contact (« STOP »). Le purger, c'est
+      re-contacter quelqu'un qui a demandé qu'on ne le fasse plus.
+    - un passage de main non résolu : quelqu'un attend encore une réponse.
+    - `records`, `bookings`, `payments`, `ai_costs` : des données de gestion, pas
+      des conversations. Leur conservation relève du droit comptable.
+    """
+    limite = datetime.utcnow() - timedelta(days=jours)
+    bilan = {"simulation": simule, "avant_le": limite.strftime("%Y-%m-%d")}
+    bilan["conversations"] = _purger_par_lots(
+        s, models.Conversation, models.Conversation.created_at < limite, simule)
+    bilan["webchat_messages"] = _purger_par_lots(
+        s, models.WebChatMessage, models.WebChatMessage.created_at < limite, simule)
+    # Sessions du chat web : seulement celles devenues vides ET anciennes. L'ordre
+    # compte, les messages viennent d'être retirés.
+    vides = ~s.query(models.WebChatMessage).filter(
+        models.WebChatMessage.session_id == models.WebChatSession.id).exists()
+    bilan["webchat_sessions"] = _purger_par_lots(
+        s, models.WebChatSession,
+        (models.WebChatSession.last_at < limite) & vides, simule)
+    bilan["staff_alerts"] = _purger_par_lots(
+        s, models.StaffAlert, models.StaffAlert.created_at < limite, simule)
+    bilan["handoffs"] = _purger_par_lots(
+        s, models.Handoff,
+        (models.Handoff.created_at < limite) & (models.Handoff.resolved.is_(True)), simule)
+    return bilan
 
 
 def entretien(session_factory) -> dict:
@@ -224,9 +305,14 @@ def entretien(session_factory) -> dict:
             .delete(synchronize_session=False)
         )
         s.commit()
+        jours = retention_conversations_jours()
+        if jours > 0:
+            bilan.update(purger_conversations(s, jours, simulation()))
     finally:
         s.close()
-    if any(bilan.values()):
+    # `bilan` porte aussi des clés non numériques (mode simulation, date de
+    # coupure) : on ne journalise que s'il s'est vraiment passé quelque chose.
+    if any(v for v in bilan.values() if isinstance(v, int) and not isinstance(v, bool)):
         logger.info("Entretien de la base : %s", bilan)
     return bilan
 
