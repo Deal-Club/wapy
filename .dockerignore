@@ -11,4 +11,11 @@ web/.next/
 qr.png
 credentials.json
 .env
+# Secrets de déploiement : `.env` seul ne vaut que pour la racine. `COPY . .` emportait
+# donc `deploy/.env`, ses copies de secours et `deploy/.uptime_env` dans l'image.
+# Le conteneur reçoit ses variables par Compose : aucun de ces fichiers n'y sert.
+**/.env
+**/.env.*
+!**/.env.example
+**/.uptime_env
 docs/
