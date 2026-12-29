@@ -1,5 +1,7 @@
 import logging
 
+import pytest
+
 from sqlalchemy.orm import sessionmaker
 
 from channel.base import IncomingMessage
@@ -284,6 +286,43 @@ def test_vision_injects_analysis_then_records_and_forwards():
     assert "MoMo" in brain.last
     # le justificatif (image) est transféré au responsable
     assert any(len(x) == 4 and x[0] == "IMG" and x[1] == "st@c.us" for x in ch.sent)
+
+
+@pytest.mark.parametrize("cid, from_me, media_type", [
+    ("120363000000000000@g.us", False, "image/jpeg"),   # photo postée dans un groupe
+    ("status@broadcast", False, "image/jpeg"),          # statut d'un contact
+    ("c@c.us", True, "image/jpeg"),                     # image envoyée par le propriétaire
+    ("120363000000000000@g.us", False, "audio/ogg"),    # note vocale d'un groupe
+    ("c@c.us", True, "audio/ogg"),                      # note vocale du propriétaire
+])
+def test_media_hors_conversation_client_jamais_lu(cid, from_me, media_type):
+    """Un média qui n'est pas un message de client ne part JAMAIS chez le modèle.
+
+    Le numéro relié reçoit aussi les groupes, les statuts et ce que le propriétaire
+    envoie lui-même. `handle_message` écarte ces messages, mais trop tard : l'image
+    était déjà téléchargée, lue par le modèle et facturée (août 2026 : 485 images
+    lues chez un établissement pour 6 messages de clients avec image). Au-delà du
+    coût, ce sont des images privées envoyées à un tiers sans raison."""
+    s = _session()
+    _, tenant = auth.signup(s, "a@b.com", "x", "T")
+    s.commit()
+    ch = _Ch()
+    telecharges, lus = [], []
+    ch.fetch_media = lambda url: telecharges.append(url) or (b"octets", media_type)
+    brain = _Brain(Decision("reply", "ne doit pas servir", "x"))
+    m = _msg(cid=cid, body="", from_me=from_me, mid="hors1")
+    m["payload"]["media_url"] = "http://waha/f.bin"
+    m["payload"]["media_type"] = media_type
+    r = process_incoming(
+        s, ch, brain, tenant, m,
+        vision_analyze=lambda b, mt: lus.append("vision") or "description",
+        transcribe=lambda b, mt: lus.append("vocal") or "transcription",
+    )
+    assert r["status"] == "ignored"
+    assert telecharges == [], "média téléchargé alors que le message est hors conversation"
+    assert lus == [], "média envoyé au modèle alors que le message est hors conversation"
+    assert brain.called is False
+    assert ch.sent == []
 
 
 def test_staff_auto_recognized_when_quoting_alert():

@@ -249,7 +249,16 @@ def process_incoming(session, channel, brain, tenant, payload, vision_analyze=No
 
     if hasattr(channel, "fetch_media"):
         raw = channel.parse_incoming(payload)
-        if raw and getattr(raw, "media_url", ""):
+        # Le numéro relié reçoit aussi les groupes, les statuts et ce que le
+        # propriétaire envoie lui-même. `handle_message` écarte ces messages, mais
+        # APRÈS ce bloc : leurs images partaient donc chez le modèle, facturées, et
+        # leurs vocaux à la transcription. Un média hors conversation client ne se
+        # télécharge pas. Mêmes critères que `handle_message`, qui reste seul à
+        # journaliser et à renvoyer « ignored ».
+        hors_conversation = bool(raw) and (
+            raw.from_me or raw.is_group or is_group(raw.chat_id) or is_broadcast(raw.chat_id)
+        )
+        if raw and getattr(raw, "media_url", "") and not hors_conversation:
             mtype = (getattr(raw, "media_type", "") or "").lower()
             p = payload.setdefault("payload", {})
             if mtype.startswith("image/") and vision_analyze and "vision" in _feats:
